@@ -42,6 +42,7 @@ public sealed class BackupManifest
     public string? EditorLanguage { get; set; }
     public List<BackupVariant> Variants { get; set; } = [];
     public List<string> Languages { get; set; } = [];
+    public Dictionary<string, string> OverlayFiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<BackupTrack> Tracks { get; set; } = [];
     public int TrackCount { get; set; }
     public int CustomCount { get; set; }
@@ -124,20 +125,26 @@ public static class StationBackupService
         }
     }
 
-    public static bool Matches(BackupManifest m, string gamePath, StationInfo station) =>
-        station.Number == m.StationNumber
-        && m.GameLabel == GameLabel(gamePath)
-        && BankPresent(m, gamePath);
-
-    private static bool BankPresent(BackupManifest m, string gamePath)
+    public static bool Matches(BackupManifest m, string gamePath, StationInfo station)
     {
-        if (!string.IsNullOrEmpty(m.BankName))
-        {
-            return GameScanner.BankPath(gamePath, m.BankName) is not null;
-        }
+        var resources = GameScanner.ReadRadioResources(gamePath);
+        return station.Number == m.StationNumber && Matches(m, GameLabel(gamePath, resources), resources);
+    }
 
-        return m.Variants.Count > 0
-            && m.Variants.All(v => GameScanner.BankPath(gamePath, v.BankName) is not null);
+    internal static bool Matches(BackupManifest m, string gameLabel, GameScanner.RadioResources resources)
+    {
+        if (gameLabel != m.GameLabel) return false;
+        if (!string.IsNullOrEmpty(m.BankName)) return resources.BankPath(m.BankName) is not null;
+        return m.Variants.Count > 0 && m.Variants.All(v => InstalledBank(resources, v.BankName, v.BankFile) is not null
+            || m.OverlayFiles.ContainsKey(v.BankFile));
+    }
+
+    private static string? InstalledBank(GameScanner.RadioResources resources, string name, string? archivedFile)
+    {
+        var path = resources.BankPath(name);
+        if (path is not null && archivedFile?.EndsWith(".assets.bank", StringComparison.OrdinalIgnoreCase) == true
+            && !GameScanner.LogicalFileName(path).EndsWith(".assets.bank", StringComparison.OrdinalIgnoreCase)) return null;
+        return path;
     }
 
     public static BackupEntry Create(string name, string gamePath, StationInfo station, string variant,
@@ -145,11 +152,12 @@ public static class StationBackupService
         Create(name, gamePath, station, variant, sources, Root, log ?? Log.Line);
 
     internal static BackupEntry CreateFromEditor(string name, string gamePath, StationInfo station, string variant,
-        IReadOnlyList<BackupTrackSource> sources, string? language, Action<string> log) =>
-        Create(name, gamePath, station, variant, sources, Root, log, language);
+        IReadOnlyList<BackupTrackSource> sources, string? language, string bankPath, BankFileStamp stamp, Action<string> log) =>
+        Create(name, gamePath, station, variant, sources, Root, log, language, (bankPath, stamp));
 
     private static BackupEntry Create(string name, string gamePath, StationInfo station, string variant,
-        IReadOnlyList<BackupTrackSource> sources, string root, Action<string> log, string? editorLanguage = null)
+        IReadOnlyList<BackupTrackSource> sources, string root, Action<string> log, string? editorLanguage = null,
+        (string Path, BankFileStamp Stamp)? loadedBank = null)
     {
         if (!station.Variants.Contains(variant, StringComparer.Ordinal))
         {
@@ -171,7 +179,7 @@ public static class StationBackupService
         try
         {
             log($"backup: saving station #{station.Number} variant={variant} game={gamePath} destination={destination}");
-            return CreateBackup(name, gamePath, station, variant, sources, destination, log, editorLanguage);
+            return CreateBackup(name, gamePath, station, variant, sources, destination, log, editorLanguage, loadedBank);
         }
         finally
         {
@@ -187,15 +195,22 @@ public static class StationBackupService
     }
 
     private static BackupEntry CreateBackup(string name, string gamePath, StationInfo station, string variant,
-        IReadOnlyList<BackupTrackSource> sources, string folder, Action<string> log, string? editorLanguage)
+        IReadOnlyList<BackupTrackSource> sources, string folder, Action<string> log, string? editorLanguage,
+        (string Path, BankFileStamp Stamp)? loadedBank)
     {
         var audioDir = Path.Combine(folder, "audio");
         Directory.CreateDirectory(audioDir);
 
         RadioInfo? radio = null;
         var languages = new List<string>();
+        var overlayFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var skippedLanguages = new List<string>();
         var resources = GameScanner.ReadRadioResources(gamePath);
+        using var editorBank = loadedBank is { } loaded ? File.OpenRead(loaded.Path) : null;
+        if (loadedBank is { } expected && (!string.Equals(expected.Path, resources.BankPath(station.BankName(variant)),
+                StringComparison.OrdinalIgnoreCase) || BankFileStamp.Read(editorBank!) != expected.Stamp))
+            throw new IOException($"The bank changed since it was opened: {expected.Path}. Reload the station before saving a backup.");
+
         var languageFiles = resources.Languages
             .OrderByDescending(file => LangCode(file).StartsWith("en", StringComparison.OrdinalIgnoreCase));
         var xmlDir = Path.Combine(folder, "xml");
@@ -221,6 +236,12 @@ public static class StationBackupService
 
             if (stationNode is null) continue;
 
+            if (resources.OverlayOnlyPath(path!) is { } xmlRelative)
+            {
+                overlayFiles.Add(languageFile, xmlRelative);
+                var template = TemplatePath(folder, languageFile);
+                Atomic.Write(template, stream => localized.Document.Save(stream));
+            }
             var language = LangCode(languageFile);
             Atomic.Write(Path.Combine(xmlDir, language + ".xml"), stationNode.ToString(SaveOptions.DisableFormatting));
             languages.Add(language);
@@ -242,6 +263,13 @@ public static class StationBackupService
             var bankPath = resources.BankPath(bankName)
                 ?? throw new FileNotFoundException($"Station bank not found: {bankName}");
 
+            var bankFile = GameScanner.LogicalFileName(bankPath);
+            using var pinnedBank = File.OpenRead(bankPath);
+            if (resources.OverlayOnlyPath(bankPath) is { } bankRelative)
+            {
+                overlayFiles.Add(bankFile, bankRelative);
+                FevBank.SaveBackupTemplate(bankPath, TemplatePath(folder, bankFile));
+            }
             var variantSources = v == variant
                 ? sources
                 : ReadDiskSources(bankPath, radio, station.Number);
@@ -288,7 +316,7 @@ public static class StationBackupService
             {
                 Variant = v,
                 BankName = bankName,
-                BankFile = GameScanner.LogicalFileName(bankPath),
+                BankFile = bankFile,
             });
             log($"backup: {bankName}: {tracks.Count - before} track(s)");
         }
@@ -297,9 +325,10 @@ public static class StationBackupService
 
         var manifest = new BackupManifest
         {
+            Version = 3,
             Name = name,
             CreatedUtc = DateTime.UtcNow.ToString("o"),
-            GameLabel = GameLabel(gamePath),
+            GameLabel = GameLabel(gamePath, resources),
             StationNumber = station.Number,
             StationName = station.Name,
             Variant = variant,
@@ -307,12 +336,14 @@ public static class StationBackupService
             BankName = "",
             Variants = variants,
             Languages = languages,
+            OverlayFiles = overlayFiles,
             Tracks = tracks,
             TrackCount = tracks.Count,
             CustomCount = tracks.Count(t => t.Role == "custom"),
             EnabledCount = tracks.Count(t => t.Enabled),
         };
 
+        resources.VerifySelection(gamePath);
         Atomic.Write(Path.Combine(folder, "manifest.json"), JsonSerializer.Serialize(manifest, JsonOpts));
         log($"backup created: {folder} ({variants.Count} bank(s), {tracks.Count} track(s))");
 
@@ -437,9 +468,9 @@ public static class StationBackupService
             throw new InvalidOperationException($"Backup restore: missing {string.Join(", ", missingTools)}.");
         }
 
-        using var transaction = new GameFileTransaction(gamePath);
+        using var transaction = new GameFileTransaction(GameScanner.MediaRoot(gamePath, true));
         transaction.EnsureGameClosed();
-        var resources = GameScanner.ReadRadioResources(gamePath);
+        var resources = GameScanner.ReadForRestore(gamePath);
         var m = e.Manifest;
 
         var tracks = m.Tracks;
@@ -460,19 +491,56 @@ public static class StationBackupService
             log?.Invoke($"restore: {groups.Count} bank(s): {string.Join(", ", groups.Select(g => g.Bank))}");
         }
 
-        var bankPaths = new List<(string Bank, string Path, List<BackupTrack> Tracks)>();
-
-        foreach (var g in groups)
+        var bankPaths = new List<(string Bank, string Source, string Target, bool Missing, List<BackupTrack> Tracks)>();
+        foreach (var group in groups)
         {
-            var bankPath = resources.BankPath(g.Bank)
-                ?? throw new InvalidOperationException($"bank not found: {g.Bank}");
-            bankPaths.Add((g.Bank, bankPath, g.Tracks));
+            var file = m.Variants.FirstOrDefault(v => string.Equals(v.BankName, group.Bank, StringComparison.OrdinalIgnoreCase))?.BankFile;
+            var source = InstalledBank(resources, group.Bank, file);
+            var missingBank = source is null;
+            string target;
+            if (source is null)
+            {
+                if (file is null || !m.OverlayFiles.TryGetValue(file, out var relative)
+                    || !string.Equals(GameScanner.RadioResources.Key(file), group.Bank, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"The backup has no template for the missing bank {group.Bank}.");
+                target = resources.OverlayTarget(relative, file);
+                source = TemplatePath(e.Folder, file);
+            }
+            else target = resources.WritePath(source);
+            transaction.ExpectBank(source);
+            bankPaths.Add((group.Bank, source, target, missingBank, group.Tracks));
         }
 
         var xmlTargets = resources.Languages.Select(language => resources.LanguagePath(language)!).ToList();
+        var missingLanguages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var fallback = xmlTargets.OrderByDescending(path => LangCode(path).Equals("en", StringComparison.OrdinalIgnoreCase)).FirstOrDefault();
+        foreach (var language in m.Languages.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var file = $"RadioInfo_{language}.xml";
+            if (resources.LanguagePath(file) is not null) continue;
+            string target;
+            string template;
+            if (m.OverlayFiles.TryGetValue(file, out var relative))
+            {
+                target = resources.OverlayTarget(relative, file);
+                template = fallback ?? TemplatePath(e.Folder, file);
+            }
+            else
+            {
+                template = fallback ?? throw new InvalidDataException($"No radio XML template for {file}.");
+                target = resources.OverlayTarget(file, file);
+            }
+            if (!File.Exists(StationSnapshotPath(e, target)))
+                throw new InvalidDataException($"Missing archived station XML for {file}.");
+            missingLanguages.Add(target, template);
+            xmlTargets.Add(target);
+        }
 
         var renamed = ResolveCustomConflicts(tracks, resources, groups.Select(g => g.Bank).ToList(), log);
         string TargetName(BackupTrack track) => renamed.GetValueOrDefault(track, track.SoundName);
+        var restoredNames = tracks.Where(track => !IsBankOnlyTrack(track))
+            .Select(track => (track.SoundName, Target: TargetName(track))).Distinct()
+            .ToLookup(pair => pair.SoundName, pair => pair.Target);
         
         var missing = tracks
             .Where(t => string.IsNullOrEmpty(t.Audio) || !File.Exists(Path.Combine(e.Folder, t.Audio)))
@@ -486,7 +554,7 @@ public static class StationBackupService
         }
 
         var referenceStations = xmlTargets.ToDictionary(path => path,
-            path => LoadBackupStation(e, path, m.StationNumber), StringComparer.OrdinalIgnoreCase);
+            path => LoadBackupStation(e, path, m.StationNumber, resources), StringComparer.OrdinalIgnoreCase);
         var archivedTracks = referenceStations
             .Where(pair => pair.Value is not null && File.Exists(StationSnapshotPath(e, pair.Key)))
             .ToDictionary(pair => pair.Key, pair => pair.Value!.ReadTracks().ToDictionary(track => track.SoundName),
@@ -526,14 +594,52 @@ public static class StationBackupService
                 track.Artist is not null && !snapshots.Any(meta =>
                     string.Equals(meta.Artist ?? "", track.Artist, StringComparison.Ordinal)));
         }
+        var newLocales = xmlTargets.Where(path => !archivedTracks.ContainsKey(path) && m.Languages.Count > 0
+            && !m.Languages.Contains(LangCode(path), StringComparer.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var archivedStations = archivedTracks.Keys.OrderByDescending(path => LangCode(path).Equals("en", StringComparison.OrdinalIgnoreCase))
+            .Select(path => referenceStations[path]!).ToArray();
+        var previousDocuments = new Dictionary<string, XDocument>(StringComparer.OrdinalIgnoreCase);
         var radioDocuments = new Dictionary<string, RadioInfo>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in xmlTargets)
         {
-            var radio = RadioInfo.Load(path);
+            var sourcePath = missingLanguages.GetValueOrDefault(path, path);
+            var radio = RadioInfo.Load(sourcePath);
+            if (fallback is null && missingLanguages.ContainsKey(path))
+                radio.Document.Descendants("RadioStation").Where(node => (int?)node.Attribute("Number") != m.StationNumber).Remove();
+            previousDocuments[path] = new XDocument(radio.Document);
+            transaction.ExpectRadio(sourcePath, radio);
             var editor = radio.StationByNumber(m.StationNumber);
+            if (archivedTracks.ContainsKey(path) && (editor is null || missingLanguages.ContainsKey(path)))
+            {
+                var saved = referenceStations[path]!.CopyStation();
+                var current = radio.Document.Descendants("RadioStation").FirstOrDefault(node => (int?)node.Attribute("Number") == m.StationNumber);
+                if (current is not null) current.ReplaceWith(saved);
+                else
+                {
+                    var parent = radio.Document.Descendants("RadioStation").FirstOrDefault()?.Parent
+                        ?? radio.Document.Descendants("RadioStations").FirstOrDefault()
+                        ?? throw new InvalidDataException($"Missing RadioStation container in {path}.");
+                    parent.Add(saved);
+                }
+                editor = radio.StationByNumber(m.StationNumber);
+            }
             if (editor is not null)
             {
                 var reference = referenceStations[path];
+                if (newLocales.Contains(path))
+                {
+                    var localized = new RadioStationEditor(editor.CopyStation());
+                    foreach (var track in tracks.Where(track => !IsBankOnlyTrack(track)))
+                    {
+                        if (localized.GetSampleMeta(track.SoundName) is not null) continue;
+                        if (reference?.GetSampleMeta(track.SoundName) is not null)
+                            localized.RestoreTrackFrom(reference, track.SoundName);
+                        else if (archivedStations.FirstOrDefault(source => source.GetSampleMeta(track.SoundName) is not null) is { } source)
+                            localized.RestoreTrackFrom(source, track.SoundName);
+                    }
+                    referenceStations[path] = reference = localized;
+                    archivedTracks[path] = localized.ReadTracks().ToDictionary(track => track.SoundName);
+                }
                 foreach (var track in tracks.Where(t => !IsBankOnlyTrack(t)))
                 {
                     var restored = reference is not null && editor.RestoreTrackFrom(reference, track.SoundName, TargetName(track));
@@ -542,6 +648,8 @@ public static class StationBackupService
                         throw new InvalidDataException($"Original XML metadata for {track.SoundName} is missing from the backup and {Path.GetFileName(path)}.");
                     }
                 }
+                if (archivedTracks.ContainsKey(path))
+                    editor.RestorePlaylistOrderFrom(reference!, restoredNames);
                 if (tracks.Any(t => t.Role == "custom") && editor.ReadTracks().Count == 0)
                 {
                     var template = reference?.ReadTracks().FirstOrDefault();
@@ -554,16 +662,15 @@ public static class StationBackupService
             radioDocuments.Add(path, radio);
         }
 
-        FileGuard.EnsureWritable(bankPaths.Select(b => b.Path).Concat(xmlTargets));
-        
-        var idsByBank = new Dictionary<string, HashSet<ulong>>(StringComparer.OrdinalIgnoreCase);
-        var framesByName = new Dictionary<string, long>(StringComparer.Ordinal);
-        var sampleRatesByName = new Dictionary<string, int>(StringComparer.Ordinal);
-        var backupCustoms = new HashSet<string>(StringComparer.Ordinal);
+        var idsByBank = new Dictionary<string, HashSet<ulong>?>(StringComparer.OrdinalIgnoreCase);
+        var removedByBank = new Dictionary<string, HashSet<ulong>>(StringComparer.OrdinalIgnoreCase);
+        var audioByTrack = new Dictionary<BackupTrack, (long Frames, int Rate)>();
 
-        foreach (var (bank, bankPath, bankTracks) in bankPaths)
+        foreach (var (bank, bankPath, target, missingBank, bankTracks) in bankPaths)
         {
-            if (bankTracks.Count == 0 && FevBank.ReadCompleteStblIdsFromFile(bankPath) is { Count: 0 })
+            HashSet<ulong> previousIds = missingBank ? [] : FevBank.ReadCompleteStblIdsFromFile(bankPath)
+                ?? throw new InvalidDataException($"Could not read track IDs from {bankPath}.");
+            if (!missingBank && bankTracks.Count == 0 && previousIds.Count == 0)
                 continue;
 
             var buildItems = bankTracks
@@ -582,13 +689,14 @@ public static class StationBackupService
                     BankId: renamed.ContainsKey(t) ? null : t.BankId))
                 .ToList();
 
-            var staged = transaction.Stage(bankPath);
+            if (missingBank && File.Exists(target)) throw new IOException($"Bank appeared during restore: {target}");
+            var staged = transaction.Stage(target);
             IReadOnlyList<AddedSample> added = [];
-            if (bankTracks.Count == 0 && File.Exists(bankPath + ".bak")
-                && FevBank.ReadCompleteStblIdsFromFile(bankPath + ".bak") is { Count: 0 })
+            var original = bankTracks.Count == 0 ? (missingBank ? bankPath : resources.OriginalPath(bankPath)) : null;
+            if (original is not null && FevBank.ReadCompleteStblIdsFromFile(original) is { Count: 0 })
             {
-                Atomic.Copy(bankPath + ".bak", staged);
-                BackupService.ValidateBank(staged, bankPath + ".bak");
+                Atomic.Copy(original, staged);
+                BackupService.ValidateBank(staged, original);
             }
             else
             {
@@ -597,10 +705,11 @@ public static class StationBackupService
                     .ConfigureAwait(false);
             }
 
-            foreach (var a in added)
+            var samples = added.ToDictionary(sample => sample.SoundName);
+            foreach (var track in bankTracks)
             {
-                framesByName[a.SoundName] = a.Frames;
-                sampleRatesByName[a.SoundName] = a.SampleRate;
+                audioByTrack[track] = samples.TryGetValue(TargetName(track), out var sample)
+                    ? (sample.Frames, sample.SampleRate) : (track.SampleLength, track.SampleRate);
             }
 
             var stagedIds = FevBank.ReadCompleteStblIdsFromFile(staged);
@@ -608,12 +717,8 @@ public static class StationBackupService
                 || !stagedIds.SetEquals(buildItems.Select(item => item.BankId ?? Lookup.SoundNameToId(item.SoundName))))
                 throw new InvalidDataException($"Restored track IDs differ from the backup for {bank}.");
             idsByBank.Add(bank, stagedIds);
-            transaction.StageOriginal(bankPath, !FevBank.LooksModified(bankPath));
-
-            foreach (var t in bankTracks.Where(t => t.Role == "custom"))
-            {
-                backupCustoms.Add(TargetName(t));
-            }
+            previousIds.ExceptWith(stagedIds);
+            removedByBank.Add(bank, previousIds);
         }
         
         var langs = 0;
@@ -629,7 +734,7 @@ public static class StationBackupService
                 continue;
             }
 
-            foreach (var (bank, _, bankTracks) in bankPaths)
+            foreach (var (bank, _, _, _, bankTracks) in bankPaths)
             {
                 if (bankTracks.Count == 0)
                 {
@@ -646,8 +751,7 @@ public static class StationBackupService
                 foreach (var t in bankTracks.Where(t => !IsBankOnlyTrack(t)))
                 {
                     var name = TargetName(t);
-                    var frames = framesByName.GetValueOrDefault(name, t.SampleLength);
-                    var sampleRate = sampleRatesByName.GetValueOrDefault(name, t.SampleRate);
+                    var (frames, sampleRate) = audioByTrack[t];
 
                     if (t.Role == "custom" && snapshot?.ContainsKey(t.SoundName) != true)
                     {
@@ -657,12 +761,14 @@ public static class StationBackupService
                     {
                         editor.ApplyReplacement(name, frames, sampleRate);
                         if (t.Role != "replacement") editor.ClearReplacement(name);
+                        if (t.Role == "default" && referenceStations[path] is { } original) editor.RestoreTempoFrom(original, name);
                         if (metadataOverrides.TryGetValue(t, out var changed))
                         {
                             editor.SetSampleMeta(name, changed.Title ? t.DisplayName : null,
                                 changed.Artist ? t.Artist : null, clearMissingArtist: changed.Artist);
                         }
-                        else editor.SetSampleMeta(name, t.DisplayName, t.Artist, clearMissingArtist: t.Role == "replacement");
+                        else if (!newLocales.Contains(path) || snapshot?.ContainsKey(t.SoundName) != true)
+                            editor.SetSampleMeta(name, t.DisplayName, t.Artist, clearMissingArtist: t.Role == "replacement");
                     }
                 }
 
@@ -681,31 +787,51 @@ public static class StationBackupService
                 }
             }
 
-            foreach (var sn in editor.CustomSoundNames().Where(c => !backupCustoms.Contains(c)).ToList())
-            {
-                editor.RemoveCustom(sn);
-                log?.Invoke($"restore xml: removed dangling custom {sn}");
-            }
-
-            var bankIds = new HashSet<ulong>();
-            foreach (var bank in editor.TrackBankNames())
-            {
-                if (!idsByBank.TryGetValue(bank, out var ids))
-                {
-                    var bankPath = resources.BankPath(bank)
-                        ?? throw new InvalidOperationException($"bank not found while restoring playlists: {bank}");
-                    var skeleton = FevBank.ReadSkeleton(bankPath);
-                    ids = skeleton.Stbl.Select(track => track.Id).ToHashSet();
-                    idsByBank.Add(bank, ids);
-                }
-                bankIds.UnionWith(ids);
-            }
+            var bankIds = resources.ReadStationIds(editor, idsByBank, log)
+                ?? throw new InvalidDataException($"Could not verify station playlists in {path}.");
             editor.ReconcileTracks(bankIds, Lookup.SoundNameToId, log);
+        }
 
-            transaction.StageRadio(radio, path);
+        foreach (var (path, radio) in radioDocuments)
+        {
+            var prior = previousDocuments[path].Descendants("RadioStation")
+                .FirstOrDefault(node => (int?)node.Attribute("Number") == m.StationNumber);
+            var before = prior is null ? null : new RadioStationEditor(prior);
+            var after = radio.StationByNumber(m.StationNumber);
+            foreach (var (bank, _, _, _, bankTracks) in bankPaths)
+            {
+                foreach (var consumer in radio.StationsForBank(bank, m.StationNumber))
+                {
+                    foreach (var track in bankTracks.Where(track => !IsBankOnlyTrack(track)))
+                    {
+                        var name = TargetName(track);
+                        var (frames, rate) = audioByTrack[track];
+                        if (!consumer.RestoreSharedTiming(name, frames, rate, track.Role == "replacement")) continue;
+                        var oldMarkers = before?.GetMarkers(name, rate);
+                        if (oldMarkers is null || after?.GetMarkers(name, rate) is not { } markers) continue;
+                        var changed = markers.Where(pair => !oldMarkers.TryGetValue(pair.Key, out var old) || old != pair.Value)
+                            .ToDictionary();
+                        if (changed.Count > 0) consumer.SetMarkers(name, changed, rate);
+                    }
+                    if (removedByBank.TryGetValue(bank, out var removed) && removed.Count > 0
+                        && resources.ReadStationIds(consumer, idsByBank, log) is { } union)
+                        consumer.ReconcileTracks(union, Lookup.SoundNameToId, log, removed);
+                }
+            }
+            if (missingLanguages.TryGetValue(path, out var template))
+            {
+                if (File.Exists(path)) throw new IOException($"Radio XML appeared during restore: {path}");
+                transaction.StageRadio(radio, template, path, m.StationNumber);
+            }
+            else
+            {
+                if (XNode.DeepEquals(previousDocuments[path], radio.Document)) continue;
+                transaction.StageRadio(radio, path, resources.WritePath(path), m.StationNumber);
+            }
             langs++;
         }
 
+        resources.VerifySelection(gamePath);
         transaction.Commit();
         log?.Invoke($"restored {restoredBanks} bank(s), {langs} language file(s)");
         return (restoredBanks, langs);
@@ -715,7 +841,7 @@ public static class StationBackupService
         && track.SoundName.StartsWith("sound_", StringComparison.Ordinal)
         && id != Lookup.SoundNameToId(track.SoundName);
 
-    private static RadioStationEditor? LoadBackupStation(BackupEntry backup, string xmlPath, int stationNumber)
+    private static RadioStationEditor? LoadBackupStation(BackupEntry backup, string xmlPath, int stationNumber, GameScanner.RadioResources resources)
     {
         var snapshot = StationSnapshotPath(backup, xmlPath);
         if (File.Exists(snapshot))
@@ -727,9 +853,11 @@ public static class StationBackupService
             }
             return new RadioStationEditor(station);
         }
-        var original = xmlPath + ".bak";
+        var original = resources.OriginalPath(xmlPath);
         return File.Exists(original) ? RadioInfo.Load(original).StationByNumber(stationNumber) : null;
     }
+
+    private static string TemplatePath(string folder, string logical) => Path.Combine(folder, "templates", logical);
 
     private static string StationSnapshotPath(BackupEntry backup, string xmlPath) =>
         Path.Combine(backup.Folder, "xml", LangCode(xmlPath) + ".xml");
@@ -961,15 +1089,16 @@ public static class StationBackupService
             ? logical[10..^4] : Path.GetFileNameWithoutExtension(logical);
     }
 
-    private static string GameLabel(string gamePath)
+    internal static string GameLabel(string gamePath, GameScanner.RadioResources resources)
     {
-        var version = GameScanner.DetectVersion(gamePath);
+        var installation = GameScanner.InstallationRoot(gamePath);
+        var version = GameScanner.DetectVersion(installation);
         if (version > 0)
         {
             return $"FH{version}";
         }
 
-        var exe = GameScanner.FindExe(gamePath);
+        var exe = GameScanner.FindExe(installation);
 
         if (exe is not null)
         {
@@ -981,8 +1110,8 @@ public static class StationBackupService
             }
         }
 
-        var bank = GameScanner.RadioBankNames(gamePath).FirstOrDefault();
-        var path = bank is null ? null : GameScanner.BankPath(gamePath, bank);
+        var bank = resources.Banks.FirstOrDefault();
+        var path = bank is null ? null : resources.BankPath(bank);
 
         return path is not null && GameScanner.LogicalFileName(path).EndsWith(".assets.bank", StringComparison.OrdinalIgnoreCase)
             ? "FH5/6" : "FH4";

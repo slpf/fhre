@@ -12,6 +12,8 @@ internal static class AccessChecks
     public static void Run(string root)
     {
         CheckGameFileTransaction(root);
+        CheckMediaFolders(root);
+        CheckPartialRestore(root);
         foreach (var obfuscated in new[] { false, true })
         {
             var game = Path.Combine(root, obfuscated ? "access-obfuscated" : "access-normal");
@@ -126,6 +128,130 @@ internal static class AccessChecks
         Console.WriteLine("Verified active resource selection, read diagnostics, bank and XML validation, shared reads and lock recovery.");
     }
 
+    private static void CheckMediaFolders(string root)
+    {
+        foreach (var name in new[] { "Media", "MediaPC", "flat" })
+        {
+            var game = Directory.CreateDirectory(Path.Combine(root, name)).FullName;
+            File.WriteAllBytes(Path.Combine(game, "ForzaHorizon5.exe"), []);
+            var originals = name == "flat" ? game : Directory.CreateDirectory(Path.Combine(game, "media", "audio")).FullName;
+            var pc = Path.Combine(game, "mediapc");
+            var originalXml = Path.Combine(originals, "RadioInfo_EN.xml");
+            File.WriteAllText(originalXml, SyntheticChecks.Xml());
+            UwpBuildChecks.WriteTemplate(Path.Combine(originals, "R1_Tracks.bank"));
+            Check(GameScanner.Scan(game).IsValid && !Directory.Exists(pc), "A read created MediaPC.");
+            var archive = Directory.CreateDirectory(Path.Combine(pc, "Audio", "archive")).FullName;
+            var archivedXml = Path.Combine(archive, "RadioInfo_EN.xml");
+            var archivedBank = Path.Combine(archive, "R1_Tracks.bank");
+            var archivedBackup = Path.Combine(Directory.CreateDirectory(Path.Combine(originals, "archive")).FullName, "RadioInfo_EN.xml.bak");
+            foreach (var decoy in new[] { archivedXml, archivedBank, archivedBackup }) File.WriteAllText(decoy, "unrelated");
+            Check(!BackupService.Has(game) && GameScanner.RadioInfoPathByFile(game, "RadioInfo_EN.xml") == originalXml,
+                "An archived file was selected as an overlay or a legacy backup.");
+            pc = name == "flat" ? pc : Directory.CreateDirectory(Path.Combine(pc, "audio")).FullName;
+            var french = Path.Combine(pc, "RadioInfo_FR.xml");
+            var modBank = Path.Combine(pc, "R1_Tracks.bank");
+            var unrelated = Path.Combine(pc, "cars.bank");
+            File.WriteAllText(french, SyntheticChecks.Xml());
+            File.WriteAllText(unrelated, "another mod");
+            UwpBuildChecks.WriteTemplate(modBank);
+            var visited = new List<string>();
+            var scan = ScanResources(game, visited.Add);
+            Check(scan is { IsValid: true, LanguageFileCount: 2, BankCount: 1 }
+                && visited.Count == 3 && visited.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals([originalXml, french, modBank])
+                && string.Equals(GameScanner.BankPath(game, "R1_Tracks"), modBank, StringComparison.OrdinalIgnoreCase) && BackupService.Has(game),
+                $"Mixed radio resources were duplicated or omitted in {name}.");
+            File.WriteAllText(modBank, "corrupt");
+            Check(GameScanner.Scan(game).Issue == GameScanner.GameScanIssue.InvalidRadioResource,
+                "A corrupt override silently fell back to Media.");
+            Check(BackupService.Restore(game).Restored == 2 && GameScanner.Scan(game).IsValid
+                && !File.Exists(modBank) && !File.Exists(french) && File.ReadAllText(unrelated) == "another mod"
+                && new[] { archivedXml, archivedBank, archivedBackup }.All(path => File.ReadAllText(path) == "unrelated")
+                && !BackupService.Has(game), "Restore all did not clear exactly the radio overrides.");
+        }
+    }
+
+    private static void CheckPartialRestore(string root)
+    {
+        var game = Directory.CreateDirectory(Path.Combine(root, "partial-restore")).FullName;
+        var media = Directory.CreateDirectory(Path.Combine(game, "Media", "Audio")).FullName;
+        var pc = Directory.CreateDirectory(Path.Combine(game, "MediaPC", "Audio")).FullName;
+        var xml = Path.Combine(media, "RadioInfo_EN.xml");
+        var overlay = Path.Combine(pc, "RadioInfo_EN.xml");
+        var backup = xml + ".bak";
+        const string clean = "<Radio><RadioStation Number='1' Name='One'/><RadioStation Number='2' Name='Two'/></Radio>";
+        File.WriteAllText(backup, clean);
+        File.WriteAllText(xml, clean.Replace("One", "legacy1").Replace("Two", "legacy2"));
+        File.WriteAllText(overlay, clean.Replace("One", "custom1").Replace("Two", "custom2"));
+        var bank = Path.Combine(media, "R1_Tracks.bank");
+        UwpBuildChecks.WriteTemplate(bank + ".bak");
+        File.WriteAllText(bank, "old modified bank");
+        var audioBank = Path.Combine(media, "R1_Tracks.assets.bank");
+        UwpBuildChecks.WriteTemplate(audioBank + ".bak");
+        var customBank = Path.Combine(pc, "R1_Tracks.bank");
+        File.WriteAllText(customBank, "mod bank");
+
+        StationInfo Station(int n) => new(n, n.ToString(), ["Tracks"], new Dictionary<string, string> { ["Tracks"] = $"R{n}_Tracks" });
+        using (File.Open(overlay, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            try
+            {
+                BackupService.RestoreStation(game, Station(1));
+                throw new InvalidOperationException("Restore accepted a locked overlay.");
+            }
+            catch (IOException) { }
+        }
+        Check(File.ReadAllText(bank) == "old modified bank" && File.Exists(bank + ".bak")
+            && File.Exists(customBank) && File.Exists(backup), "A failed restore consumed a backup or changed a layer.");
+        BackupService.RestoreStation(game, Station(1));
+        Check(File.Exists(backup) && !File.Exists(bank + ".bak") && File.Exists(audioBank) && !File.Exists(audioBank + ".bak") && !File.Exists(customBank)
+            && File.ReadAllText(xml).Contains("legacy2") && File.ReadAllText(overlay).Contains("custom2")
+            && !File.ReadAllText(overlay).Contains("custom1"), "Station restore lost edits on another station or its legacy backup.");
+        BackupService.RestoreStation(game, Station(2));
+        Check(File.ReadAllText(xml) == clean && !File.Exists(backup) && !File.Exists(overlay)
+            && !BackupService.Has(game), "The last restore left a redundant XML or legacy backup.");
+
+        File.Move(xml, backup);
+        File.WriteAllText(overlay, clean.Replace("One", "overlay"));
+        var catalog = typeof(GameScanner).GetMethod("ReadRadioResources", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [game])!;
+        Check(string.Equals((string?)catalog.GetType().GetMethod("OriginalPath")!.Invoke(catalog, [overlay]), backup, StringComparison.OrdinalIgnoreCase),
+            "An overlay lost its legacy original when the base XML was absent.");
+        File.SetAttributes(backup, FileAttributes.ReadOnly);
+        var retained = new List<string>();
+        try
+        {
+            BackupService.Restore(game, retainedBackup: retained.Add);
+            Check(File.ReadAllText(xml) == clean && !File.Exists(overlay) && File.Exists(backup)
+                && retained.Contains(backup, StringComparer.OrdinalIgnoreCase), "A read-only legacy backup prevented restoration or was silently consumed.");
+        }
+        finally { File.SetAttributes(backup, FileAttributes.Normal); }
+        var blocked = Path.Combine(pc, "FMODBanks");
+        File.WriteAllText(blocked, "expected folder");
+        File.WriteAllText(overlay, clean.Replace("One", "overlay"));
+        try
+        {
+            BackupService.Restore(game);
+            throw new InvalidOperationException("Restore accepted an incomplete catalog.");
+        }
+        catch (IOException ex) when (ex.Message.Contains(blocked, StringComparison.OrdinalIgnoreCase)) { }
+        Check(File.Exists(backup) && File.Exists(overlay), "Incomplete discovery changed the installation.");
+        File.Delete(blocked);
+        BackupService.Restore(game);
+        Check(!File.Exists(backup), "A writable backup was not cleaned on retry.");
+
+        var id = Guid.NewGuid();
+        var journal = Path.Combine(game, ".fhre-transaction.json");
+        var rolledBackXml = $"{xml}.{id:N}.rollback";
+        File.Move(xml, rolledBackXml);
+        File.WriteAllText(xml, "partial update");
+        File.WriteAllText($"{overlay}.{id:N}.rollback", "deleted override");
+        var changes = new[] { new { Target = xml, Existed = true, Delete = false }, new { Target = overlay, Existed = true, Delete = true } };
+        File.WriteAllText(journal, JsonSerializer.Serialize(new { Id = id, Settled = false, Changes = changes }));
+        var transaction = typeof(BackupService).Assembly.GetType("FH6RB.Services.GameFileTransaction", true)!;
+        using var recovery = (IDisposable)Activator.CreateInstance(transaction, Path.Combine(game, "MediaPC"))!;
+        Check(File.ReadAllText(xml) == clean && File.ReadAllText(overlay) == "deleted override" && !File.Exists(journal),
+            "A new overlay operation missed an interrupted two-layer restore.");
+    }
+
     private static void CheckSettingsPersistence(string root)
     {
         var path = Path.Combine(root, "settings-fixture.json");
@@ -164,6 +290,11 @@ internal static class AccessChecks
 
         File.WriteAllText(path, """{"SettingsVersion":7,"WindowSizes":null,"GamePath":null}""");
         var nullable = Read();
+        Check(nullable.ShuffleStationPlaylists && new AppSettings().ShuffleStationPlaylists,
+            "Playlist shuffle did not default to enabled for existing and new settings.");
+        nullable.ShuffleStationPlaylists = false;
+        save.Invoke(null, [nullable, path]);
+        Check(!Read().ShuffleStationPlaylists, "The saved playlist shuffle preference was lost.");
         Check(nullable.WindowSizes is { Count: 0 } && nullable.GamePath == "",
             "Null values in settings were not normalized.");
 

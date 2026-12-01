@@ -12,6 +12,7 @@
         Title="{x:Static assets:Str.TitleSettings}">
 
     <Grid RowDefinitions="*,Auto">
+        <ScrollViewer>
         <StackPanel HorizontalAlignment="Stretch" Margin="16">
             <TextBlock Classes="sect" Text="{x:Static assets:Str.SecGamePath}"/>
             <Grid ColumnDefinitions="*,Auto">
@@ -117,8 +118,18 @@
                                    Foreground="{DynamicResource TxtFaint}" FontSize="11.5" TextWrapping="Wrap"/>
                     </StackPanel>
                 </Border>
+
+                <TextBlock Classes="sect" Text="{x:Static assets:Str.SecOther}" Margin="12,24,0,8"/>
+                <Border Background="{DynamicResource BgInput}" BorderBrush="{DynamicResource BgDarkest}"
+                        BorderThickness="1" CornerRadius="8" Padding="12">
+                    <CheckBox IsChecked="{Binding ShuffleStationPlaylists}"
+                              Content="{x:Static assets:Str.LblShuffleStationPlaylists}"
+                              ToolTip.Tip="{x:Static assets:Str.TipShuffleStationPlaylists}"
+                              Foreground="{DynamicResource TxtMute}" FontSize="12.5"/>
+                </Border>
             </StackPanel>
         </StackPanel>
+        </ScrollViewer>
 
         <Border Grid.Row="1" Background="{DynamicResource Bg2}"
                 BorderBrush="{DynamicResource LineSoft}" BorderThickness="0,1,0,0" Padding="20,13">

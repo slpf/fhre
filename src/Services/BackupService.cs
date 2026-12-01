@@ -6,212 +6,258 @@ namespace FH6RB.Services;
 
 public static class BackupService
 {
-    internal static List<string> Find(string gamePath) => GameScanner.BackupFiles(gamePath);
-
-    public static bool Has(string gamePath) => Find(gamePath).Count > 0;
-
-    public static bool HasModified(string gamePath)
+    public static bool Has(string gamePath)
     {
-        if (string.IsNullOrWhiteSpace(gamePath) || !Directory.Exists(gamePath))
-        {
-            return false;
-        }
-
-        foreach (var file in GameScanner.LanguageFiles(gamePath))
-        {
-            var path = GameScanner.RadioInfoPathByFile(gamePath, file);
-
-            if (path is null)
-            {
-                continue;
-            }
-
-            try
-            {
-                var text = File.ReadAllText(path);
-
-                if (text.Contains(RadioInfo.XmlMarker) || text.Contains(Naming.CustomPrefix))
-                {
-                    return true;
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        return false;
+        if (string.IsNullOrWhiteSpace(gamePath) || !Directory.Exists(gamePath)) return false;
+        var resources = GameScanner.ReadRadioResources(gamePath);
+        return resources.Overrides.Any() || resources.Backups.Count > 0;
     }
 
-    public static (int Banks, int Langs) RestoreStation(string gamePath, StationInfo station, Action<string>? log = null)
+    public static (int Banks, int Langs) RestoreStation(string gamePath, StationInfo station, Action<string>? log = null,
+        Action<string>? retainedBackup = null)
     {
         using var transaction = new GameFileTransaction(gamePath);
         transaction.EnsureGameClosed();
-        var resources = GameScanner.ReadRadioResources(gamePath);
-        var bankTargets = new List<(string Dst, string Bak, string Name)>();
-
-        foreach (var variant in station.Variants)
+        var resources = GameScanner.ReadForRestore(gamePath);
+        var cleanup = new List<string>();
+        var backups = resources.Backups.ToLookup(path => GameScanner.RadioResources.Key(path[..^4]), StringComparer.OrdinalIgnoreCase);
+        if (backups.Count == 0) transaction.LimitToOverlay();
+        var banks = resources.Banks.Concat(backups.Select(group => group.Key)).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(key => RadioCatalog.TryParseBank(key, out var number, out _) && number == station.Number);
+        var baseIds = new Dictionary<string, HashSet<ulong>>(StringComparer.OrdinalIgnoreCase);
+        var restoredSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var sampleCache = new Dictionary<string, Dictionary<ulong, FevBank.BankTrack>>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<ulong, FevBank.BankTrack> Samples(string path)
         {
-            var bankName = station.BankName(variant);
-            var dst = resources.BankPath(bankName);
-
-            if (dst is null)
+            if (!sampleCache.TryGetValue(path, out var samples))
             {
-                log?.Invoke($"restore: bank not found {bankName}");
-                continue;
+                transaction.ExpectBank(path);
+                samples = FevBank.ReadTrackInfoFromFile(path).ToDictionary(track => track.Id);
+                sampleCache.Add(path, samples);
             }
-
-            var bak = dst + ".bak";
-
-            if (!File.Exists(bak))
-            {
-                log?.Invoke($"restore: no original for {bankName}");
-                continue;
-            }
-
-            bankTargets.Add((dst, bak, bankName));
+            return samples;
         }
-
-        var xmlTargets = new List<(string Path, string Bak)>();
-
-        foreach (var langFile in resources.Languages)
+        var legacyChanges = new Dictionary<string, HashSet<ulong>>(StringComparer.OrdinalIgnoreCase);
+        var overlayChanges = new Dictionary<string, HashSet<ulong>>(StringComparer.OrdinalIgnoreCase);
+        var legacyRemoved = new HashSet<ulong>();
+        var overlayRemoved = new HashSet<ulong>();
+        var bankCount = 0;
+        foreach (var key in banks)
         {
-            var path = resources.LanguagePath(langFile);
-
-            if (path is null)
+            var basePath = resources.BasePath(key);
+            var overrides = resources.OverridesFor(key).ToArray();
+            var bankBackups = backups[key];
+            var audioBackup = bankBackups.FirstOrDefault(path => GameScanner.LogicalFileName(path[..^4])
+                .EndsWith(".assets.bank", StringComparison.OrdinalIgnoreCase))
+                ?? bankBackups.FirstOrDefault(path => basePath is null ||
+                    string.Equals(path[..^4], basePath, StringComparison.OrdinalIgnoreCase));
+            var baseline = audioBackup ?? basePath;
+            if (baseline is not null)
             {
-                continue;
+                transaction.ExpectBank(baseline);
+                restoredSources.Add(key, baseline);
             }
-
-            var bak = path + ".bak";
-
-            if (!File.Exists(bak))
+            var ids = audioBackup is not null ? ValidateBank(audioBackup, audioBackup)
+                : baseline is null ? [] : FevBank.ReadCompleteStblIdsFromFile(baseline);
+            if (ids is null && overrides.Length > 0) throw new IOException($"Could not read original bank: {baseline}");
+            if (ids is not null) baseIds[key] = ids;
+            foreach (var backup in bankBackups)
             {
-                continue;
+                var isAudio = string.Equals(backup, audioBackup, StringComparison.OrdinalIgnoreCase);
+                if (!isAudio)
+                {
+                    transaction.ExpectBank(backup);
+                    ValidateBank(backup, backup);
+                }
+                if (StageIfDifferent(transaction, backup, backup[..^4]) is not null && isAudio)
+                {
+                    legacyChanges[key] = ids!;
+                    CollectRemoved(basePath, ids!, legacyRemoved);
+                }
+                cleanup.Add(backup);
             }
-
-            xmlTargets.Add((path, bak));
+            foreach (var overlay in overrides)
+            {
+                overlayChanges[key] = ids!;
+                CollectRemoved(overlay, ids!, overlayRemoved);
+                transaction.Delete(overlay);
+            }
+            if (bankBackups.Any() || overrides.Length > 0) bankCount++;
         }
+        foreach (var pair in legacyChanges) overlayChanges.TryAdd(pair.Key, pair.Value);
+        overlayRemoved.UnionWith(legacyRemoved);
 
-        var restoredIds = new Dictionary<string, HashSet<ulong>>(StringComparer.OrdinalIgnoreCase);
-        var changedBanks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var removed = new HashSet<ulong>();
         var langs = 0;
-        foreach (var (dst, bak, name) in bankTargets)
+        var languages = resources.Languages.Concat(backups.Select(group => group.Key).Where(key => key.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var key in languages)
         {
-            var staged = StageIfDifferent(transaction, bak, dst);
-            var ids = ValidateBank(staged ?? bak, bak);
-            restoredIds.Add(name, ids);
-            if (staged is null) continue;
-
-            changedBanks.Add(name, staged);
-            if (FevBank.ReadCompleteStblIdsFromFile(dst) is { } previous)
-                removed.UnionWith(previous.Where(id => !ids.Contains(id)));
-        }
-
-        var bankIds = restoredIds.ToDictionary(pair => pair.Key, pair => (HashSet<ulong>?)pair.Value, StringComparer.OrdinalIgnoreCase);
-        var selectedBanks = new Dictionary<string, HashSet<ulong>>(restoredIds, StringComparer.OrdinalIgnoreCase);
-        foreach (var bankName in station.Variants.Select(station.BankName))
-        {
-            if (!selectedBanks.ContainsKey(bankName) && resources.BankPath(bankName) is { } bankPath
-                && FevBank.ReadCompleteStblIdsFromFile(bankPath) is { } ids)
+            var backup = backups[key].FirstOrDefault();
+            var basePath = resources.BasePath(key);
+            var overrides = resources.OverridesFor(key).ToArray();
+            if (backup is null && overrides.Length == 0) continue;
+            RadioInfo? baseline = basePath is null ? null : ReadRadio(basePath);
+            if (baseline is not null) transaction.ExpectRadio(basePath!, baseline);
+            var touched = false;
+            if (backup is not null)
             {
-                selectedBanks.Add(bankName, ids);
-                bankIds[bankName] = ids;
-            }
-        }
-        foreach (var (path, bak) in xmlTargets)
-        {
-            try
-            {
-                var original = ReadRadioBackup(bak, bak);
-                var orig = original.Document.Descendants("RadioStation")
-                    .FirstOrDefault(s => (int?) s.Attribute("Number") == station.Number);
-
-                if (orig is null)
+                var original = ReadRadio(backup);
+                transaction.ExpectRadio(backup, original);
+                var changed = baseline is null || ResetStation(baseline, original, station.Number, baseIds, legacyChanges,
+                    legacyRemoved, resources.BasePath, restoredSources, Samples, log);
+                if (baseline is null || SameRadio(baseline, original))
                 {
-                    log?.Invoke("restore xml: station not in original");
-                    continue;
+                    StageIfDifferent(transaction, backup, backup[..^4]);
+                    cleanup.Add(backup);
+                    baseline = original;
+                    touched = true;
                 }
-
-                var radio = RadioInfo.Load(path);
-                var before = new XDocument(radio.Document);
-                var live = radio.Document.Descendants("RadioStation")
-                    .FirstOrDefault(s => (int?) s.Attribute("Number") == station.Number);
-
-                if (live is null)
+                else if (changed)
                 {
-                    log?.Invoke("restore xml: station not found");
-                    continue;
+                    baseline.Document.Save(transaction.Stage(basePath!));
+                    touched = true;
                 }
-
-                var edited = new RadioStationEditor(live);
-                var reference = new RadioStationEditor(orig);
-                var markerChanges = reference.ReadTracks().Where(track => !edited.SameAudioFields(reference, track.SoundName))
-                    .Select(track => track.SoundName).ToHashSet(StringComparer.Ordinal);
-                live.ReplaceWith(new XElement(orig));
-                RestoreSharedAudio(radio, original, station.Number, selectedBanks, restoredIds, markerChanges,
-                    removed, resources, bankIds, log);
-                langs++;
-                if (XNode.DeepEquals(before, radio.Document)) continue;
-                radio.Save(transaction.Stage(path));
             }
-            catch (Exception ex)
+            foreach (var overlay in overrides)
             {
-                throw new IOException($"Could not prepare station XML {path}: {ex.Message}", ex);
+                var live = ReadRadio(overlay);
+                transaction.ExpectRadio(overlay, live);
+                var changed = ResetStation(live, baseline, station.Number, baseIds, overlayChanges,
+                    overlayRemoved, resources.BankPath, restoredSources, Samples, log);
+                if (baseline is null ? !live.Document.Descendants("RadioStation").Any() : SameRadio(live, baseline))
+                {
+                    transaction.Delete(overlay);
+                    touched = true;
+                }
+                else if (changed)
+                {
+                    live.Document.Save(transaction.Stage(overlay));
+                    touched = true;
+                }
             }
+            if (touched) langs++;
         }
-
-        var withoutBackup = resources.Languages.Select(resources.LanguagePath).OfType<string>()
-            .Where(path => !File.Exists(path + ".bak")).ToArray();
-        if (changedBanks.Count > 0 && withoutBackup.Length > 0)
-        {
-            var layouts = changedBanks.ToDictionary(pair => pair.Key,
-                pair => FevBank.ReadTrackInfoFromFile(pair.Value).ToDictionary(track => track.Id), StringComparer.OrdinalIgnoreCase);
-            foreach (var path in withoutBackup)
-            {
-                var radio = RadioInfo.Load(path);
-                if (layouts.Any(pair => radio.StationsForBank(pair.Key).SelectMany(editor => editor.ReadTracks())
-                    .Any(track => NeedsOriginalTiming(track, pair.Value, removed))))
-                    throw new IOException($"Cannot restore a bank without the original RadioInfo: {path}");
-            }
-        }
-
         transaction.Commit();
-        log?.Invoke($"restored station #{station.Number}: {bankTargets.Count} bank(s), {langs} language file(s)");
-        return (bankTargets.Count, langs);
+        foreach (var path in cleanup) transaction.CleanRestoredBackup(path, retainedBackup);
+        log?.Invoke($"Restored station #{station.Number}: {bankCount} banks, {langs} languages.");
+        return (bankCount, langs);
     }
 
-    private static bool NeedsOriginalTiming(RadioTrack track, IReadOnlyDictionary<ulong, FevBank.BankTrack> originals,
-        IReadOnlySet<ulong> removed)
+    private static void CollectRemoved(string? path, HashSet<ulong> restored, HashSet<ulong> removed)
     {
-        var id = Lookup.SoundNameToId(track.SoundName);
-        if (removed.Contains(id)) return true;
-        if (!originals.TryGetValue(id, out var original)) return false;
-        if (original.SampleRate <= 0) return true;
-
-        var originalLength = track.UsesMilliseconds
-            ? (long)Math.Round(original.Frames * 1000m / original.SampleRate, MidpointRounding.AwayFromZero)
-            : original.Frames;
-        return track.Replaced || track.SampleLength != originalLength
-            || !track.UsesMilliseconds && track.SampleRate > 0 && track.SampleRate != original.SampleRate;
+        if (path is not null && FevBank.ReadCompleteStblIdsFromFile(path) is { } previous)
+            removed.UnionWith(previous.Where(id => !restored.Contains(id)));
     }
 
-    private static void RestoreSharedAudio(RadioInfo radio, RadioInfo original, int stationNumber,
+    private static bool SameRadio(RadioInfo left, RadioInfo right)
+    {
+        static IEnumerable<XNode> Content(RadioInfo radio) => radio.Document.Nodes()
+            .Where(node => node is not XComment comment || comment.Value.Trim() != RadioInfo.XmlMarker + " edited");
+        return Content(left).SequenceEqual(Content(right), new XNodeEqualityComparer());
+    }
+
+    private static bool ResetStation(RadioInfo live, RadioInfo? original, int number,
+        Dictionary<string, HashSet<ulong>> selected, Dictionary<string, HashSet<ulong>> changed,
+        HashSet<ulong> removed, Func<string, string?> bankPath, IReadOnlyDictionary<string, string> restoredSources,
+        Func<string, Dictionary<ulong, FevBank.BankTrack>> samples, Action<string>? log)
+    {
+        var before = new XDocument(live.Document);
+        static XElement? Station(RadioInfo? radio, int number) => radio?.Document.Descendants("RadioStation")
+            .FirstOrDefault(node => (int?)node.Attribute("Number") == number);
+        var current = Station(live, number);
+        var source = Station(original, number);
+        var markers = new HashSet<string>(StringComparer.Ordinal);
+        if (source is null) current?.Remove();
+        else
+        {
+            var reference = new RadioStationEditor(source);
+            if (current is not null)
+            {
+                var edited = new RadioStationEditor(current);
+                markers.UnionWith(reference.ReadTracks().Where(track => !edited.SameAudioFields(reference, track.SoundName))
+                    .Select(track => track.SoundName));
+                current.ReplaceWith(new XElement(source));
+            }
+            else
+            {
+                var next = source.ElementsAfterSelf("RadioStation").Select(node => (int?)node.Attribute("Number"))
+                    .OfType<int>().Select(n => Station(live, n)).FirstOrDefault(node => node is not null);
+                if (next is not null) next.AddBeforeSelf(new XElement(source));
+                else
+                {
+                    var container = live.Document.Descendants("RadioStation").FirstOrDefault()?.Parent
+                        ?? live.Document.Descendants(source.Parent!.Name).FirstOrDefault()
+                        ?? throw new InvalidDataException("Missing RadioStation container.");
+                    container.Add(new XElement(source));
+                }
+            }
+            if (live.StationByNumber(number) is { } reset)
+                ReconcileBorrowedBanks(reset, current is null ? null : new RadioStationEditor(current), selected, bankPath, samples, log);
+        }
+        RestoreSharedAudio(live, original, number, selected, changed, markers, removed, bankPath,
+            selected.ToDictionary(pair => pair.Key, pair => (HashSet<ulong>?)pair.Value, StringComparer.OrdinalIgnoreCase), restoredSources, samples, log);
+        return !XNode.DeepEquals(before, live.Document);
+    }
+
+    private static void ReconcileBorrowedBanks(RadioStationEditor editor, RadioStationEditor? previous,
+        IReadOnlyDictionary<string, HashSet<ulong>> owned, Func<string, string?> bankPath,
+        Func<string, Dictionary<ulong, FevBank.BankTrack>> samples, Action<string>? log)
+    {
+        var banks = editor.TrackBankNames().ToArray();
+        var foreign = banks.Where(bank => RadioCatalog.TryParseBank(bank, out var number, out _) && number != editor.Number).ToArray();
+        if (foreign.Length == 0) return;
+        var ownBanks = banks.Except(foreign, StringComparer.OrdinalIgnoreCase).ToArray();
+        var ownIds = new HashSet<ulong>();
+        foreach (var bank in ownBanks)
+        {
+            if (owned.TryGetValue(bank, out var ids)) ownIds.UnionWith(ids);
+            else if (bankPath(bank) is { } path) throw new IOException($"Could not verify track IDs in {path}.");
+        }
+        var borrowed = new Dictionary<ulong, FevBank.BankTrack>();
+        foreach (var bank in foreign)
+        {
+            if (bankPath(bank) is not { } path) continue;
+            foreach (var pair in samples(path)) borrowed.TryAdd(pair.Key, pair.Value);
+        }
+        var previousTracks = previous?.ReadTracks().ToDictionary(track => track.SoundName);
+        foreach (var pair in previousTracks ?? [])
+        {
+            var id = Lookup.SoundNameToId(pair.Key);
+            if (borrowed.ContainsKey(id) && !ownIds.Contains(id) && editor.GetSampleMeta(pair.Key) is null)
+                editor.RestoreTrackFrom(previous!, pair.Key);
+        }
+        foreach (var track in editor.ReadTracks())
+        {
+            var id = Lookup.SoundNameToId(track.SoundName);
+            if (ownIds.Contains(id) || !borrowed.TryGetValue(id, out var sample) || sample.SampleRate <= 0) continue;
+            var replaced = previousTracks?.GetValueOrDefault(track.SoundName)?.Replaced == true;
+            if (replaced) editor.RestoreAudioFieldsFrom(previous!, track.SoundName, restoreMarkers: true);
+            editor.RestoreSharedTiming(track.SoundName, sample.Frames, sample.SampleRate, replaced);
+        }
+        ownIds.UnionWith(borrowed.Keys);
+        editor.ReconcileTracks(ownIds, Lookup.SoundNameToId, log);
+    }
+
+    private static void RestoreSharedAudio(RadioInfo radio, RadioInfo? original, int stationNumber,
         IReadOnlyDictionary<string, HashSet<ulong>> selectedBanks, IReadOnlyDictionary<string, HashSet<ulong>> restoredIds,
-        IReadOnlySet<string> markerChanges, IReadOnlySet<ulong> removed, GameScanner.RadioResources resources,
-        Dictionary<string, HashSet<ulong>?> bankIds, Action<string>? log)
+        IReadOnlySet<string> markerChanges, IReadOnlySet<ulong> removed, Func<string, string?> bankPath,
+        Dictionary<string, HashSet<ulong>?> bankIds, IReadOnlyDictionary<string, string> restoredSources,
+        Func<string, Dictionary<ulong, FevBank.BankTrack>> samples, Action<string>? log)
     {
         foreach (var (bank, ids) in selectedBanks)
         {
             foreach (var editor in radio.StationsForBank(bank, stationNumber))
             {
-                if (editor.Number is not { } number || original.StationByNumber(number) is not { } reference) continue;
+                var reference = editor.Number is { } number ? original?.StationByNumber(number) : null;
                 foreach (var track in editor.ReadTracks())
                 {
                     var restoreMarkers = markerChanges.Contains(track.SoundName);
-                    if ((restoreMarkers || restoredIds.ContainsKey(bank)) && ids.Contains(Lookup.SoundNameToId(track.SoundName)))
-                        editor.RestoreAudioFieldsFrom(reference, track.SoundName, restoreMarkers);
+                    var id = Lookup.SoundNameToId(track.SoundName);
+                    if ((!restoreMarkers && !restoredIds.ContainsKey(bank)) || !ids.Contains(id)) continue;
+                    if (reference is not null && editor.RestoreAudioFieldsFrom(reference, track.SoundName, restoreMarkers)) continue;
+                    if (restoredSources.TryGetValue(bank, out var path) && samples(path).TryGetValue(id, out var sample)
+                        && sample.SampleRate > 0)
+                        editor.RestoreSharedTiming(track.SoundName, sample.Frames, sample.SampleRate, replaced: false);
                 }
                 if (removed.Count == 0) continue;
 
@@ -220,7 +266,7 @@ public static class BackupService
                 {
                     if (!bankIds.TryGetValue(name, out var current))
                     {
-                        var path = resources.BankPath(name);
+                        var path = bankPath(name);
                         current = path is null ? null : FevBank.ReadCompleteStblIdsFromFile(path);
                         bankIds.Add(name, current);
                     }
@@ -234,34 +280,33 @@ public static class BackupService
         }
     }
 
-    public static (int Restored, int Failed) Restore(string gamePath, Action<string>? log = null)
+    public static (int Restored, int Failed) Restore(string gamePath, Action<string>? log = null, Action<string>? retainedBackup = null)
     {
         using var transaction = new GameFileTransaction(gamePath);
-        return Restore(transaction, Find(gamePath), log);
-    }
-
-    internal static (int Restored, int Failed) Restore(string gamePath, IReadOnlyList<string> baks, Action<string>? log)
-    {
-        using var transaction = new GameFileTransaction(gamePath);
-        return Restore(transaction, baks, log);
-    }
-
-    private static (int Restored, int Failed) Restore(GameFileTransaction transaction, IReadOnlyList<string> baks, Action<string>? log)
-    {
         transaction.EnsureGameClosed();
         var restored = 0;
-        foreach (var bak in baks)
+        var resources = GameScanner.ReadForRestore(gamePath);
+        var backups = resources.Backups;
+        if (backups.Count == 0) transaction.LimitToOverlay();
+        foreach (var bak in backups)
         {
+            transaction.ExpectBank(bak);
             var target = bak[..^4];
             var staged = StageIfDifferent(transaction, bak, target);
             if (GameScanner.LogicalFileName(target).EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
-                ReadRadioBackup(staged ?? bak, bak);
+                ReadRadio(staged ?? bak, bak);
             else
                 ValidateBank(staged ?? bak, bak);
             if (staged is not null) restored++;
         }
+        foreach (var path in resources.Overrides)
+        {
+            transaction.Delete(path);
+            restored++;
+        }
 
         transaction.Commit();
+        foreach (var path in backups) transaction.CleanRestoredBackup(path, retainedBackup);
         log?.Invoke($"restored {restored} original file(s)");
         return (restored, 0);
     }
@@ -292,7 +337,7 @@ public static class BackupService
         return true;
     }
 
-    private static RadioInfo ReadRadioBackup(string path, string backup)
+    private static RadioInfo ReadRadio(string path, string? source = null)
     {
         try
         {
@@ -303,7 +348,7 @@ public static class BackupService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException or InvalidDataException)
         {
-            throw new IOException($"Invalid original RadioInfo backup: {backup}", ex);
+            throw new IOException($"Invalid RadioInfo: {source ?? path}", ex);
         }
     }
 

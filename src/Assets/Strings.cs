@@ -98,6 +98,9 @@ public static class Str
     public const string HintPeakLimiter = "Applies constant gain toward the loudness target, then attenuates only peaks that exceed the ceiling. No automatic gain is added after limiting.";
     public const string HintEncoding = "Parallel jobs while building. Higher is faster but uses more CPU, RAM and disk.";
     public const string SecQuality = "QUALITY";
+    public const string SecOther = "OTHER";
+    public const string LblShuffleStationPlaylists = "Shuffle station playlists on build";
+    public const string TipShuffleStationPlaylists = "Each build shuffles FreeRoam and Event independently across all banks of the selected station.";
     public const string LblEncodingQuality = "Encoding quality";
     public const string HintQuality = "Applies to newly encoded Vorbis and XMA audio. Higher quality usually creates larger banks. Existing encoded audio that needs codec conversion uses 100%.";
     public const string HintRestore = "Reverts banks and RadioInfo to their pre-build state.";
@@ -122,11 +125,11 @@ public static class Str
     public const string StatusDeletedFmt = "Deleted: {0}";
     public const string StatusRestoreTrackFmt = "Restored: {0}";
     public const string DlgRestoreTrackTitle = "Restore track";
-    public const string DlgRestoreTrackBody = "Restore this track to its original audio and metadata from the backup? Build to apply.";
+    public const string DlgRestoreTrackBody = "Restore this track to its original audio and metadata from the original game files? Build to apply.";
     public const string DlgRestoreNoBakTitle = "No backup";
-    public const string DlgRestoreNoBakBody = "No original backup (.bak) exists for this bank. Build at least once first, or use Restore station.";
+    public const string DlgRestoreNoBakBody = "No original bank was found in Media or in a legacy backup.";
     public const string DlgRestoreNotInBakTitle = "Track not in backup";
-    public const string DlgRestoreNotInBakBody = "This track was not found in the original backup (.bak), so its audio can't be restored.";
+    public const string DlgRestoreNotInBakBody = "This track was not found in the original bank, so its audio can't be restored.";
     public const string StatusReplacingFmt = "Replacing {0}…";
     public const string StatusReplaceStagedFmt = "Replaced: {0}";
     public const string StatusDecodeFailed = "Couldn't decode this track for marker editing.";
@@ -301,14 +304,15 @@ public static class Str
     public const string StatusBackupFailedFmt = "Backup failed: {0}";
     public const string StatusBackupSaving = "Saving backup…";
     public const string StatusBackupRestoring = "Restoring backup…";
-    public const string StatusRestoreNoOriginal = "No original backup found. Build at least once first.";
+    public const string StatusRestoreNoOriginal = "No radio overrides or original backups were found.";
+    public const string StatusRetainedBackupsFmt = " Original backups retained: {0}";
     public const string StatusRestoreStationFmt = "Restored {0}: {1} banks, {2} languages.";
     public const string DlgRestoreStationTitle = "Restore station to original";
-    public const string DlgRestoreStationBody = "Replace \"{0}\" with the original game banks and metadata? Any custom tracks and edits on this station will be lost. Other stations are not affected.";
+    public const string DlgRestoreStationBody = "Replace \"{0}\" with the original game banks and metadata? Any custom tracks and edits on this station will be lost. Tracks that use these banks on other stations will also use the restored audio.";
     public const string DlgRestoreStationOk = "Restore";
     public const string DlgRestoreStationCancel = "Cancel";
     public const string DlgRestoreAllTitle = "Restore all stations";
-    public const string DlgRestoreAllBody = "Restore all banks and metadata to their original (pre-build) state? Any custom tracks and edits across all stations will be lost.";
+    public const string DlgRestoreAllBody = "Remove all radio bank and metadata overrides from MediaPC and restore any legacy originals in Media? Any custom tracks and edits across all stations will be lost.";
 
     public const string TipMenu = "Menu";
     public const string MenuRestoreStation = "Restore this station";

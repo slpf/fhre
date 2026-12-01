@@ -131,8 +131,10 @@ internal static class SyntheticChecks
             Check(File.ReadAllBytes(baseBank).SequenceEqual(originalBank), "An invalid backup changed the live bank.");
         }
         File.WriteAllBytes(baseBank + ".bak", originalBank);
+        var originalXml = File.ReadAllBytes(xml);
+        File.Copy(xml, xml + ".bak");
         File.Delete(xml);
-        Check(BackupService.Restore(game).Restored == 1 && File.ReadAllBytes(xml).SequenceEqual(File.ReadAllBytes(xml + ".bak")),
+        Check(BackupService.Restore(game).Restored == 1 && File.ReadAllBytes(xml).SequenceEqual(originalXml) && !File.Exists(xml + ".bak"),
             "The original XML could not be restored after the live file was removed.");
         var vm = CreateVm(game, "RadioInfo_EN.xml");
         try
@@ -146,7 +148,7 @@ internal static class SyntheticChecks
             vm.Settings.LastLanguage = "RadioInfo_FR.xml";
             vm.Settings.LastStationBank = "R6_Tracks_";
             var scanForEditor = typeof(GameScanner).GetMethod("ScanForEditor", BindingFlags.NonPublic | BindingFlags.Static)!;
-            var editorScan = (GameScanner.GameScanResult)scanForEditor.Invoke(null, [game, vm.Settings.LastLanguage])!;
+            var editorScan = (GameScanner.GameScanResult)scanForEditor.Invoke(null, [game, vm.Settings.LastLanguage, CancellationToken.None])!;
             var reference = (ValueTuple<string, RadioInfo>)typeof(GameScanner.GameScanResult)
                 .GetProperty("ReferenceRadio", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(editorScan)!;
             Method("ApplyGameScan").Invoke(vm, [editorScan]);

@@ -29,7 +29,7 @@ The latest release is available on Nexus Mods:
 - Built-in editor for Forza Horizon timing markers.
 - Preview tracks and loops directly in the editor.
 - Automatic search for potential seamless loop regions.
-- Automatic backup of original game files.
+- Builds changed radio files in `MediaPC`.
 - Manual backups for individual stations.
 
 ## How to add your own music to Forza Horizon
@@ -48,7 +48,9 @@ Your custom music is now part of the selected in-game radio station.
 
 You can also replace original tracks with your own music or disable original tracks completely.
 
-FHRE automatically creates a backup of the affected original game files before they are modified.
+FHRE reads each radio bank and language XML from `MediaPC` when present and uses `Media` for the rest. Build creates the necessary folders in `MediaPC` and writes only changed resources.
+
+**Restore this station** restores the selected station across bank variants and languages. **Restore all stations** removes radio overrides, including radio files installed by other mods. Both commands also restore applicable legacy `.bak` files in `Media` and remove backups after their contents have been restored.
 
 # Limitations
 
@@ -121,7 +123,7 @@ dotnet publish src\FH6RB.csproj -c Release -r win-x64 --self-contained true `
 
 On launch, point the application to the game's installation folder. It then scans that folder
 for the game executable, the RadioInfo files, and the sound banks, lists the radio stations,
-and lets you add tracks. A backup of the affected files is created before the first change.
+and lets you add tracks.
 
 # Disclaimer
 

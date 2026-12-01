@@ -14,10 +14,11 @@ internal static class RadioBuildChecks
         const string stock = "STOCK_TRACK";
         const string english = "RadioInfo_EN.xml";
         const string german = "RadioInfo_DE.xml";
-        var game = Directory.CreateDirectory(Path.Combine(temp, "radio-edits")).FullName;
+        var installation = Path.Combine(temp, "radio-edits");
+        var game = Directory.CreateDirectory(Path.Combine(installation, "mediapc")).FullName;
         var bank = Path.Combine(game, bankName + ".assets.bank");
         var sibling = Path.Combine(game, secondBank + ".assets.bank");
-        var settings = new AppSettings { GamePath = game, LoudnessNormalize = false };
+        var settings = new AppSettings { GamePath = installation, LoudnessNormalize = false };
         writeEmptyBank(sibling, 12);
         await BankBuildService.BuildToFileAsync(sibling, bank,
             [new BuildItem(stock, true, originalAudio, null, null, null, true)], settings);
@@ -33,13 +34,17 @@ internal static class RadioBuildChecks
                 """);
         }
 
+        var media = Directory.CreateDirectory(Path.Combine(installation, "media")).FullName;
+        var originals = new[] { bank, Path.Combine(game, english), Path.Combine(game, german) }
+            .ToDictionary(path => Path.Combine(media, Path.GetFileName(path)), File.ReadAllBytes);
+        foreach (var (path, bytes) in originals) File.WriteAllBytes(path, bytes);
         var vm = (MainWindowViewModel) RuntimeHelpers.GetUninitializedObject(typeof(MainWindowViewModel));
         const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
         typeof(MainWindowViewModel).GetField("<Settings>k__BackingField", fields)!.SetValue(vm, settings);
         var loadedRadio = typeof(MainWindowViewModel).GetField("_loadedRadio", fields)!;
         var build = typeof(MainWindowViewModel).GetMethod("BuildGameFilesAsync", fields)!;
-        var resources = typeof(GameScanner).GetMethod("ReadRadioResources", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [game]);
-        var station = RadioCatalog.Build(game, Load(english)).Single();
+        var resources = typeof(GameScanner).GetMethod("ReadRadioResources", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [installation]);
+        var station = RadioCatalog.Build(installation, Load(english)).Single();
         RadioInfo Load(string file) => RadioInfo.Load(Path.Combine(game, file));
         List<BuildItem> Read(string file) => BankReader.ReadTracks(bank, Load(file), 1).Tracks
             .Select(track => new BuildItem(track.SoundName, false, null, track.DisplayName, track.Artist, null, track.Enabled,
@@ -48,7 +53,7 @@ internal static class RadioBuildChecks
             string[]? other = null, string name = bankName, Action<string>? progress = null,
             CancellationToken ct = default, Action? beginCommit = null) =>
             (Task<(IReadOnlyList<AddedSample>, long, int, int)>) build.Invoke(vm,
-                [game, station, name, Path.Combine(game, name + ".assets.bank"), Path.Combine(game, file), other ?? [],
+                [installation, station, name, Path.Combine(game, name + ".assets.bank"), Path.Combine(game, file), other ?? [],
                     resources, items, settings, progress ?? (_ => { }), ct, beginCommit])!;
 
         var stale = Read(english);
@@ -86,6 +91,17 @@ internal static class RadioBuildChecks
             && File.ReadAllBytes(bank).SequenceEqual(originalBank), "A conflicting XML write changed the bank or lost the external edit.");
 
         var custom = new BuildItem(Naming.MakeSoundName(0), true, replacementAudio, "German title", "Local artist", null, true);
+        var competingBank = Path.Combine(temp, "competing.bank");
+        await BankBuildService.BuildToFileAsync(sibling, competingBank, [custom], settings);
+        var emptySibling = File.ReadAllBytes(sibling);
+        var xmlBeforeConflict = File.ReadAllBytes(Path.Combine(game, german));
+        await RejectAsync(() => Build(german, [..Read(german), custom],
+            beginCommit: () => File.Copy(competingBank, sibling, overwrite: true)), "already in use");
+        Check(File.ReadAllBytes(bank).SequenceEqual(originalBank)
+            && File.ReadAllBytes(Path.Combine(game, german)).SequenceEqual(xmlBeforeConflict)
+            && File.ReadAllBytes(sibling).SequenceEqual(File.ReadAllBytes(competingBank)),
+            "A late import ID conflict modified the station or reverted an external bank update.");
+        File.WriteAllBytes(sibling, emptySibling);
         await Build(german, [..Read(german), custom]);
         await Build(english, Read(english), [german]);
         Check(Load(german).StationByNumber(1)!.GetSampleMeta(custom.SoundName)?.DisplayName == custom.DisplayName,
@@ -180,6 +196,8 @@ internal static class RadioBuildChecks
         await Build(english, Read(english).Where(item => item.SoundName != custom.SoundName).ToList());
         Check(Load(english).Document.DescendantNodes().OfType<XComment>().Any(comment => comment.Value == note),
             "Deleting a track removed an unrelated playlist comment.");
+        Check(originals.All(file => File.ReadAllBytes(file.Key).SequenceEqual(file.Value) && !File.Exists(file.Key + ".bak")),
+            "Building MediaPC changed files in Media.");
         Console.WriteLine("Verified RadioInfo conflicts, cross-language custom tracks, ID reservations, localized metadata and BPM restoration.");
     }
 

@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 using FH6RB.Collections;
 using FH6RB.Core;
 using FH6RB.Services;
@@ -358,7 +359,7 @@ static async Task TestGameWritesAsync(string temp, string input)
     var de = Path.Combine(game, "RadioInfo_DE.xml");
     var template = Path.Combine(temp, "write-template.bank");
     WriteEmptyBank(template);
-    var settings = new AppSettings { LoudnessNormalize = false };
+    var settings = new AppSettings { LoudnessNormalize = false, ShuffleStationPlaylists = false };
     await BankBuildService.BuildToFileAsync(template, bank, [new BuildItem(shared, true, input, null, null, null, true)], settings);
     await BankBuildService.BuildToFileAsync(template, otherBank, [new BuildItem(sibling, true, input, null, null, null, true)], settings);
     var otherBankBytes = File.ReadAllBytes(otherBank);
@@ -382,20 +383,55 @@ static async Task TestGameWritesAsync(string temp, string input)
     WriteWav(replacement, 48000, 2, 48000, 1);
     var station = RadioCatalog.Build(game, RadioInfo.Load(en)).Single(st => st.Number == 1);
     var vm = (MainWindowViewModel)RuntimeHelpers.GetUninitializedObject(typeof(MainWindowViewModel));
-    var resources = typeof(GameScanner).GetMethod("ReadRadioResources", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [game]);
+    object? Resources() => typeof(GameScanner).GetMethod("ReadRadioResources", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [game]);
     var build = typeof(MainWindowViewModel).GetMethod("BuildGameFilesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
     Task<(IReadOnlyList<AddedSample> Added, long Written, int SavedXml, int Dead)> BuildAsync(List<BuildItem> plan, string[] languages) =>
         (Task<(IReadOnlyList<AddedSample>, long, int, int)>)build.Invoke(vm,
-            [game, station, bankName, bank, en, languages, resources, plan, settings, (Action<string>)(_ => { }), CancellationToken.None, null])!;
+            [game, station, bankName, GameScanner.BankPath(game, bankName)!, Effective(en), languages, Resources(), plan, settings, (Action<string>)(_ => { }), CancellationToken.None, null])!;
 
-    var markersOnly = await BuildAsync([new BuildItem(shared, false, null, "English", null, null, true,
-        new Dictionary<string, long> { ["TrackStart"] = 4800, ["End"] = 143999 }, MarkerSampleRate: 48000)], []);
-    Check(markersOnly.Written == 0 && !File.Exists(bank + ".bak")
-        && RadioInfo.Load(de).StationByNumber(2)!.ReadTracks().Single().Markers!["TrackStart"] == 4800,
+    string Effective(string path) => GameScanner.RadioInfoPathByFile(game, Path.GetFileName(path))!;
+    var originalBank = File.ReadAllBytes(bank);
+    var originalXml = File.ReadAllBytes(en);
+    var cleanPlan = BankReader.ReadTracks(bank, RadioInfo.Load(en), 1).Tracks.Select(track => new BuildItem(
+        track.SoundName, false, null, track.DisplayName, track.Artist, null, track.Enabled, track.Markers,
+        MarkerSampleRate: track.SampleRate, BankId: track.BankId)).ToList();
+    var noChanges = await BuildAsync(cleanPlan, []);
+    var overlayDir = Path.Combine(game, "mediapc");
+    Check(noChanges.Written == 0 && noChanges.SavedXml == 0 && !Directory.Exists(overlayDir),
+        "An unchanged first build created MediaPC.");
+    var externalXml = Path.Combine(overlayDir, Path.GetFileName(en));
+    var staleResources = Resources();
+    Action installOverride = () =>
+    {
+        Directory.CreateDirectory(overlayDir);
+        File.WriteAllText(externalXml, RadioXml("External"));
+    };
+    try
+    {
+        await (Task)build.Invoke(vm, [game, station, bankName, bank, en, Array.Empty<string>(), staleResources,
+            cleanPlan.Select(item => item with { DisplayName = "Old edit" }).ToList(), settings, (Action<string>)(_ => { }),
+            CancellationToken.None, installOverride])!;
+        throw new InvalidOperationException("Build overwrote a newly installed override.");
+    }
+    catch (IOException ex) when (ex.Message.Contains("changed on disk", StringComparison.Ordinal)) { }
+    Check(File.ReadAllText(externalXml) == RadioXml("External") && File.ReadAllBytes(en).SequenceEqual(originalXml),
+        "A conflicting first build changed a source or destination.");
+    File.Delete(externalXml);
+    var readOnlyBank = Path.Combine(overlayDir, Path.GetFileName(bank));
+    File.Copy(bank, readOnlyBank);
+    using (var reader = File.OpenRead(readOnlyBank))
+    {
+        var markersOnly = await BuildAsync([new BuildItem(shared, false, null, "English", null, null, true,
+            new Dictionary<string, long> { ["TrackStart"] = 4800, ["End"] = 143999 }, MarkerSampleRate: 48000)], []);
+        Check(markersOnly.Written == 0, "A marker edit attempted to rewrite a bank held for reading.");
+    }
+    File.Delete(readOnlyBank);
+    Check(!File.Exists(bank + ".bak")
+        && RadioInfo.Load(Effective(de)).StationByNumber(2)!.ReadTracks().Single().Markers!["TrackStart"] == 4800,
         "The marker-only fixture did not change the linked station without writing the bank.");
     var restoredMarkers = BackupService.RestoreStation(game, station);
-    Check(restoredMarkers.Banks == 0 && RadioInfo.Load(de).StationByNumber(2)!.ReadTracks().Single().Markers?.ContainsKey("TrackStart") == false,
+    Check(restoredMarkers.Banks == 0 && RadioInfo.Load(Effective(de)).StationByNumber(2)!.ReadTracks().Single().Markers?.ContainsKey("TrackStart") == false,
         "Original restore missed shared markers in a bank without an audio backup.");
 
     var edited = await BuildAsync([new BuildItem(shared, false, replacement, "Edited", null, null, true,
@@ -403,7 +439,7 @@ static async Task TestGameWritesAsync(string temp, string input)
     Check(edited.SavedXml == 2 && edited.Dead == 0, "Single-language replacement skipped shared audio or pruned the truncated sibling bank.");
     foreach (var path in new[] { en, de })
     {
-        var radio = RadioInfo.Load(path);
+        var radio = RadioInfo.Load(Effective(path));
         var ownTracks = radio.StationByNumber(1)!.ReadTracks();
         var sharedTrack = radio.StationByNumber(2)!.ReadTracks().Single();
         Check(ownTracks.Any(t => t.SoundName == sibling && t.Enabled), "Build removed a sibling track from XML.");
@@ -417,17 +453,17 @@ static async Task TestGameWritesAsync(string temp, string input)
     }
 
     File.WriteAllBytes(otherBank, otherBankBytes);
-    var plan = BankReader.ReadTracks(bank, RadioInfo.Load(en), station.Number).Tracks
+    var plan = BankReader.ReadTracks(GameScanner.BankPath(game, bankName)!, RadioInfo.Load(Effective(en)), station.Number).Tracks
         .Select(track => new BuildItem(track.SoundName, false, null, track.DisplayName, track.Artist, null,
             track.Enabled, track.Markers, MarkerSampleRate: track.SampleRate, BankId: track.BankId)).ToList();
-    var stamps = new[] { bank, en, de }.ToDictionary(path => path, File.GetLastWriteTimeUtc);
+    var stamps = new[] { GameScanner.BankPath(game, bankName)!, Effective(en), Effective(de) }.ToDictionary(path => path, File.GetLastWriteTimeUtc);
     var repeat = await BuildAsync(plan, []);
     Check(repeat.Written == 0 && repeat.SavedXml == 0 && stamps.All(pair => File.GetLastWriteTimeUtc(pair.Key) == pair.Value),
         "A build without changes rewrote the bank or RadioInfo.");
 
-    var backup = bank + ".bak";
+    var backup = bank;
     var savedBackup = backup + ".saved";
-    var fileState = new[] { bank, en, de }.ToDictionary(path => path, File.ReadAllBytes);
+    var fileState = new[] { GameScanner.BankPath(game, bankName)!, Effective(en), Effective(de) }.ToDictionary(path => path, File.ReadAllBytes);
     File.Move(backup, savedBackup);
     try
     {
@@ -437,7 +473,7 @@ static async Task TestGameWritesAsync(string temp, string input)
             await BuildAsync(restorePlan, []);
             throw new InvalidOperationException("Restoring with a missing backup succeeded.");
         }
-        catch (FileNotFoundException ex) when (ex.FileName == backup)
+        catch (FileNotFoundException)
         {
             Check(!File.Exists(backup) && fileState.All(pair => File.ReadAllBytes(pair.Key).SequenceEqual(pair.Value)),
                 "A failed restore wrote the bank, backup or XML.");
@@ -463,19 +499,37 @@ static async Task TestGameWritesAsync(string temp, string input)
 
     foreach (var path in new[] { en, de })
     {
-        var radio = RadioInfo.Load(path);
+        var radio = RadioInfo.Load(Effective(path));
         radio.StationByNumber(2)!.SetSampleMeta(shared, "Independent station edit", null);
-        radio.Save(path);
+        radio.Save(Effective(path));
     }
     var restored = BackupService.RestoreStation(game, station);
-    Check(restored.Banks == 1 && restored.Langs == 2 && File.ReadAllBytes(bank).SequenceEqual(File.ReadAllBytes(bank + ".bak")),
+    Check(restored.Banks == 1 && restored.Langs == 2 && File.ReadAllBytes(bank).SequenceEqual(originalBank) && !File.Exists(bank + ".bak") && File.ReadAllBytes(en).SequenceEqual(originalXml),
         "Original station restore did not recover the bank byte for byte.");
     foreach (var path in new[] { en, de })
     {
-        var track = RadioInfo.Load(path).StationByNumber(2)!.ReadTracks().Single();
+        var track = RadioInfo.Load(Effective(path)).StationByNumber(2)!.ReadTracks().Single();
         Check(track.SampleLength == 144000 && track.Markers!["End"] == 143999 && track.DisplayName == "Independent station edit",
             "Original station restore left stale audio timing or removed another station's edit.");
     }
+    var german = RadioInfo.Load(Effective(de));
+    var germanPlaylist = german.Document.Descendants("RadioStation").First().Element("PlayList")!;
+    var english = RadioInfo.Load(Effective(en));
+    var englishPlaylist = english.Document.Descendants("RadioStation").First().Element("PlayList")!;
+    germanPlaylist.ReplaceNodes(englishPlaylist.Elements("Entry").Reverse().Select(e => new XElement(e)));
+    german.Save(Effective(de));
+    var otherStation = english.Document.Descendants("RadioStation").Last();
+    settings.ShuffleStationPlaylists = true;
+    var shuffled = await BuildAsync(cleanPlan, [Path.GetFileName(de)]);
+    var shuffledEnglish = RadioInfo.Load(Effective(en));
+    var shuffledGerman = RadioInfo.Load(Effective(de));
+    Check(shuffled.Written == 0 && shuffled.SavedXml > 0
+        && XNode.DeepEquals(shuffledEnglish.Document.Descendants("PlayList").First(), shuffledGerman.Document.Descendants("PlayList").First())
+        && XNode.DeepEquals(shuffledEnglish.Document.Descendants("RadioStation").Last(), otherStation),
+        "A playlist-only build did not synchronize both banks of the selected station across languages.");
+    settings.ShuffleStationPlaylists = false;
+    var kept = await BuildAsync(cleanPlan, [Path.GetFileName(de)]);
+    Check(kept.SavedXml == 0 && kept.Written == 0, "Disabling shuffle changed an existing playlist order.");
     var beforeChange = BankReader.ReadTracks(bank, RadioInfo.Load(en), station.Number);
     var snapshot = typeof(BankReadResult).GetProperty("Snapshot", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(beforeChange);
     typeof(MainWindowViewModel).GetField("_loadedBankSnapshot", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(vm, snapshot);

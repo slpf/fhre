@@ -36,16 +36,24 @@ public static class BankSize
     {
         if (!double.IsFinite(seconds) || seconds <= 0) return 0;
 
+        if (mode == 16) return FadpcmBytes((long)Math.Ceiling(seconds * SampleRate), Channels);
+
         var bytesPerSecond = mode switch
         {
             10 => SampleRate * Channels * 2.0,
-            16 => SampleRate * Channels * 0.5,
             _ => VorbisBytesPerSec(vorbisQuality)
         };
         var data = (long) Math.Ceiling(seconds * bytesPerSecond);
 
         data += (Align - (int)(data % Align)) % Align;
         return data + SampleHeaderBytes;
+    }
+
+    internal static long FadpcmBytes(long frames, int channels)
+    {
+        if (frames <= 0 || channels <= 0) return 0;
+        var blocks = (frames - 1) / 256 + 1;
+        return FH6RB.Core.FevBank.AlignDataLength(checked(blocks * 140 * channels)) + SampleHeaderBytes;
     }
 
     public static string Mb(long bytes) => $"{bytes / (1024.0 * 1024.0):0.0} MB";

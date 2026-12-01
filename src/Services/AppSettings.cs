@@ -14,6 +14,7 @@ public sealed class AppSettings
     public double TargetTruePeak { get; set; } = -1.0;
     public bool LoudnessNormalize { get; set; } = true;
     public bool MeasureTrackLoudness { get; set; } = true;
+    public bool ShuffleStationPlaylists { get; set; } = true;
     private bool? _peakLimiter;
     private bool? _legacyDynamicNormalization;
     public bool PeakLimiter

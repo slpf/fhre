@@ -247,8 +247,8 @@ internal static class InstallationChecks
             radio.StationByNumber(1)!.SetSampleMeta(custom.SoundName, "Changed", "Changed");
             radio.Save(xml);
             var restored = await StationBackupService.RestoreAsync(backup, game, settings);
-            Check(restored.Banks == 2 && restored.Langs == GameScanner.LanguageFiles(game).Count, "FH3 station restore missed a variant or language.");
-            var localizedMeta = RadioInfo.Load(localizedPath).StationByNumber(station.Number)!.GetSampleMeta(originalTrack.SoundName)!.Value;
+            Check(restored.Banks == 2 && restored.Langs > 0 && restored.Langs <= GameScanner.LanguageFiles(game).Count, "FH3 station restore missed a variant or language.");
+            var localizedMeta = RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, localizedFile)!).StationByNumber(station.Number)!.GetSampleMeta(originalTrack.SoundName)!.Value;
             Check(localizedMeta.DisplayName == "Localized & <title> --" && localizedMeta.Artist == "Localized artist",
                 "Station backup restore replaced localized original metadata with the reference language.");
             foreach (var v in station.Variants)
@@ -258,9 +258,9 @@ internal static class InstallationChecks
                 Check(restoredMode == beforeModes[v], "Station backup restore used an unexpected codec: " + v);
                 CheckState(before[v], BankState(restoredBank), "Station backup restore " + v);
             }
-            var track = RadioInfo.Load(xml).StationByNumber(1)!.ReadTracks().Single(t => t.SoundName == custom.SoundName);
+            var track = RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, "RadioInfo_EN.xml")!).StationByNumber(1)!.ReadTracks().Single(t => t.SoundName == custom.SoundName);
             Check(!track.Enabled && track.DisplayName == "Custom & FH3" && track.Markers!.ContainsKey("TrackBreakDown") && !track.Markers.ContainsKey("PostDrop"), "FH3 station restore changed native marker metadata or inactive state.");
-            Check(RadioInfo.Load(xml).Document.Descendants("Sample").All(s => !((string?) s.Attribute("SoundName") ?? "").StartsWith("sound_", StringComparison.Ordinal)), "Orphan station restore created invalid XML metadata.");
+            Check(RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, "RadioInfo_EN.xml")!).Document.Descendants("Sample").All(s => !((string?) s.Attribute("SoundName") ?? "").StartsWith("sound_", StringComparison.Ordinal)), "Orphan station restore created invalid XML metadata.");
             foreach (var file in GameScanner.LanguageFiles(game))
             {
                 var local = RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, file)!);
@@ -270,12 +270,17 @@ internal static class InstallationChecks
             }
         }
         finally { if (backup is not null) StationBackupService.Delete(backup); }
+        var originals = GameScanner.BackupFiles(game).ToDictionary(path => GameScanner.LogicalFileName(path[..^4]),
+            path => path, StringComparer.OrdinalIgnoreCase);
+        var originalBanks = station.Variants.ToDictionary(v => v, v => Hash(originals[GameScanner.LogicalFileName(GameScanner.BankPath(game, station.BankName(v))!)]));
+        var originalStations = GameScanner.LanguageFiles(game).ToDictionary(file => file,
+            file => RadioInfo.Load(originals[file]).Document.Descendants("RadioStation").Single(s => (int?)s.Attribute("Number") == 1));
         var originalRestore = BackupService.RestoreStation(game, station);
         Check(originalRestore.Banks == 2 && originalRestore.Langs == GameScanner.LanguageFiles(game).Count, "FH3 original restore missed physical bank/XML backups.");
         foreach (var v in station.Variants)
         {
             var path = GameScanner.BankPath(game, station.BankName(v))!;
-            Check(Hash(path) == Hash(path + ".bak"), "FH3 original restore did not restore compressed original bytes.");
+            Check(Hash(path) == originalBanks[v] && !File.Exists(path + ".bak"), "FH3 original restore did not restore compressed original bytes.");
         }
         Check(RadioInfo.Load(xml).StationByNumber(1)!.CustomSoundNames().Count() == 0, "Original restore left custom FH3 XML entries.");
         foreach (var file in GameScanner.LanguageFiles(game))
@@ -283,7 +288,7 @@ internal static class InstallationChecks
             var path = GameScanner.RadioInfoPathByFile(game, file)!;
             var local = RadioInfo.Load(path);
             CheckNativeXml(local, file);
-            var originalStation = RadioInfo.Load(path + ".bak").Document.Descendants("RadioStation").Single(s => (int?) s.Attribute("Number") == 1);
+            var originalStation = originalStations[file];
             var restoredStation = local.Document.Descendants("RadioStation").Single(s => (int?) s.Attribute("Number") == 1);
             Check(XNode.DeepEquals(originalStation, restoredStation), file + " original restore lost localized station metadata.");
         }

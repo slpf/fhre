@@ -1,5 +1,7 @@
 namespace FH6RB.Services;
 
+internal sealed class GameFilesInUseException(string message) : IOException(message);
+
 public static class FileGuard
 {
     public static bool IsLocked(string? path)
@@ -33,7 +35,7 @@ public static class FileGuard
 
         if (locked.Count > 0)
         {
-            throw new InvalidOperationException("files in use: " + string.Join(", ", locked.Select(Path.GetFileName)));
+            throw new GameFilesInUseException("files in use: " + string.Join(", ", locked.Select(Path.GetFileName)));
         }
     }
 }

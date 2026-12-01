@@ -569,6 +569,26 @@ public sealed class FevBank
 
     private static string Tag4(byte[] b, int o) => $"{(char)b[o]}{(char)b[o + 1]}{(char)b[o + 2]}{(char)b[o + 3]}";
 
+    internal static void SaveBackupTemplate(string source, string target)
+    {
+        using var input = File.OpenRead(source);
+        var skeleton = ReadSkeleton(input);
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        if (skeleton.Empty)
+        {
+            Atomic.Copy(source, target);
+            return;
+        }
+
+        var (header, samples) = Fsb5.ReadLayout(skeleton.Fsb5HeaderRegion);
+        var names = new byte[checked((int)U32(header, 16))];
+        input.Position = skeleton.DataStartAbs - names.Length;
+        input.ReadExactly(names);
+        AssembleToFile(target, skeleton.FmtChunk, skeleton.ListPayload, skeleton.StblRelOff, skeleton.StblOldSize,
+            BuildStbl(skeleton.Stbl), header, samples.Select(sample => sample.Header).ToArray(),
+            Enumerable.Repeat(new DataRef(source, 0, 0), samples.Count).ToArray(), names);
+    }
+
     public static BankSkeleton ReadSkeleton(string path)
     {
         using var fs = File.OpenRead(path);
@@ -751,7 +771,7 @@ public sealed class FevBank
         f.Flush(flushToDisk: true);
     }
     
-    private static long AlignDataLength(long length) => checked(length + (0x20 - length % 0x20) % 0x20);
+    internal static long AlignDataLength(long length) => checked(length + (0x20 - length % 0x20) % 0x20);
 
     public static readonly byte[] ModMarker = "FH6RBANK"u8.ToArray();
     

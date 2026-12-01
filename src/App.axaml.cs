@@ -57,7 +57,6 @@ public partial class App : Application
                 }
                 else if (!vm.HasValidGamePath)
                 {
-                    await vm.RestoreAvailability;
                     if (window.IsVisible && !vm.HasValidGamePath && !vm.CanRestoreAll)
                         await window.ShowSettingsAsync(firstRun: true);
                 }

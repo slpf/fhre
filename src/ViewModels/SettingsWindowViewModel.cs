@@ -68,6 +68,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
 
     [ObservableProperty] private bool _peakLimiter;
     [ObservableProperty] private bool _measureTrackLoudness;
+    [ObservableProperty] private bool _shuffleStationPlaylists;
 
     public bool CanEditPeakLimiter => LoudnessNormalize;
 
@@ -103,6 +104,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
         _loudnessNormalize = settings.LoudnessNormalize;
         _peakLimiter = settings.PeakLimiter;
         _measureTrackLoudness = settings.MeasureTrackLoudness;
+        _shuffleStationPlaylists = settings.ShuffleStationPlaylists;
         _vorbisQuality = settings.VorbisQuality;
         _encodeParallelism = settings.EncodeParallelism > 0
             ? Math.Min(settings.EncodeParallelism, MaxThreads)
@@ -169,7 +171,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
 
         try
         {
-            var result = await Task.Run(() => GameScanner.Scan(path, token), token);
+            var result = await Task.Run(() => GameScanner.ScanForEditor(path, _settings.LastLanguage, token), token);
 
             if (token.IsCancellationRequested)
             {
@@ -202,14 +204,14 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
 
     private void ApplyGameScan(GameScanner.GameScanResult result)
     {
-        IsValid = result.IsValid;
-        _validatedScan = result.IsValid ? result : null;
+        IsValid = result.IsValid || result.CanRestore;
+        _validatedScan = IsValid ? result : null;
         var found = result.ExePath is not null || result.LanguageFileCount > 0 || result.BankCount > 0;
         GameLine = result.GameName;
         ExeLine = result.ExePath is null ? "" : string.Format(Str.FoundFmt, Path.GetFileName(result.ExePath));
         LangLine = found ? string.Format(Str.LocalizationsFmt, result.LanguageFileCount) : "";
         BankLine = found ? string.Format(Str.RadioBanksFmt, result.BankCount) : "";
-        Error = IsValid && result.Issue != GameScanner.GameScanIssue.PartialAccess ? "" : FormatScanError(result);
+        Error = result.IsValid && result.Issue != GameScanner.GameScanIssue.PartialAccess ? "" : FormatScanError(result);
     }
 
     internal static string FormatScanError(GameScanner.GameScanResult r)
@@ -247,6 +249,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
             draft.LoudnessNormalize = d.LoudnessNormalize;
             draft.PeakLimiter = d.PeakLimiter;
             draft.MeasureTrackLoudness = d.MeasureTrackLoudness;
+            draft.ShuffleStationPlaylists = d.ShuffleStationPlaylists;
             draft.MarkerDefaults = new();
             draft.WaveformLabelRows = new();
             draft.LoopAutoTune = d.LoopAutoTune;
@@ -272,6 +275,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
         LoudnessNormalize = _settings.LoudnessNormalize;
         PeakLimiter = _settings.PeakLimiter;
         MeasureTrackLoudness = _settings.MeasureTrackLoudness;
+        ShuffleStationPlaylists = _settings.ShuffleStationPlaylists;
         VorbisQuality = _settings.VorbisQuality;
 
         Saved = true;
@@ -297,6 +301,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
             draft.LoudnessNormalize = LoudnessNormalize;
             draft.PeakLimiter = PeakLimiter;
             draft.MeasureTrackLoudness = MeasureTrackLoudness;
+            draft.ShuffleStationPlaylists = ShuffleStationPlaylists;
             draft.VorbisQuality = VorbisQuality;
         });
         SavedScan = _validatedScan;

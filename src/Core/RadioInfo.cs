@@ -61,18 +61,27 @@ public sealed class RadioInfo
         }
         catch (System.Xml.XmlException)
         {
-            var repaired = RawAmpersand.Replace(xml, match => match.Value == "&" ? "&amp;" : match.Value);
-            return parse(repaired);
+            return parse(EscapeRawAmpersands(xml));
         }
     }
 
     public const string XmlMarker = "FH6RB";
 
-    public void Save(string path)
+    internal static string EscapeRawAmpersands(string xml) =>
+        RawAmpersand.Replace(xml, match => match.Value == "&" ? "&amp;" : match.Value);
+
+    public void Save(string path) => Save(path, null);
+
+    internal void Save(string path, int? stationNumber)
     {
-        foreach (var station in _doc.Descendants("RadioStation"))
+        if (stationNumber is int number)
         {
-            new RadioStationEditor(station).NormalizeDisabledEntries();
+            StationByNumber(number)?.RepairDisabledEntries();
+        }
+        else
+        {
+            foreach (var station in _doc.Descendants("RadioStation"))
+                new RadioStationEditor(station).RepairDisabledEntries();
         }
         if (!_doc.Nodes().OfType<XComment>().Any(c => c.Value.Contains(XmlMarker)))
         {
@@ -131,6 +140,7 @@ public sealed class RadioInfo
 public sealed class RadioStationEditor(XElement station)
 {
     private XElement Station => station;
+    internal XElement CopyStation() => new(station);
     internal int? Number => (int?)station.Attribute("Number");
 
     public bool UsesMilliseconds => station.Elements("Playlist")
@@ -151,6 +161,43 @@ public sealed class RadioStationEditor(XElement station)
     private XElement? FreeRoamPlaylist => MusicPlaylists.FirstOrDefault(pl =>
         (string?) pl.Attribute("Type") == (UsesMilliseconds ? "FreeroamTracks" : "FreeRoam"));
 
+    internal static void ShuffleMusicPlaylists(IEnumerable<RadioStationEditor> stations, Random random)
+    {
+        var playlists = stations.SelectMany(st => st.MusicPlaylists);
+        foreach (var group in playlists.GroupBy(pl => (string?)pl.Attribute("Type")))
+        {
+            var nameAttribute = group.Key is "FreeroamTracks" or "EventTracks" ? "SoundName" : "Name";
+            var lists = group.Select(pl => NamedEntries(pl, nameAttribute).ToArray()).ToArray();
+            var keys = lists.SelectMany(entries => entries.Select(entry => entry.Key)).Distinct().ToArray();
+            random.Shuffle(keys);
+            var rank = keys.Index().ToDictionary(pair => pair.Item, pair => pair.Index);
+            foreach (var entries in lists)
+            {
+                var ordered = entries.OrderBy(entry => rank[entry.Key]).ToArray();
+                var entriesByName = entries.GroupBy(entry => entry.Key.Name, entry => entry.Node)
+                    .ToDictionary(group => group.Key, group => new Queue<XElement>(group));
+                for (var i = 0; i < entries.Length; i++)
+                {
+                    var next = entriesByName[ordered[i].Key.Name].Dequeue();
+                    if (entries[i].Node != next)
+                        entries[i].Node.ReplaceWith(new XElement(next));
+                }
+            }
+        }
+    }
+
+    private static IEnumerable<((string Name, int Occurrence) Key, XElement Node)> NamedEntries(XElement playlist, string nameAttribute)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var entry in playlist.Elements("Entry"))
+        {
+            if ((string?)entry.Attribute(nameAttribute) is not { Length: > 0 } name) continue;
+            var occurrence = counts.GetValueOrDefault(name);
+            counts[name] = occurrence + 1;
+            yield return ((name, occurrence), entry);
+        }
+    }
+
     private IEnumerable<(XElement Element, XComment? Comment)> TrackNodes()
     {
         if (!UsesMilliseconds)
@@ -166,17 +213,11 @@ public sealed class RadioStationEditor(XElement station)
 
         foreach (var playlist in MusicPlaylists)
         {
-            foreach (var node in playlist.Nodes())
+            foreach (var entry in playlist.Elements("Entry")) yield return (entry, null);
+            foreach (var comment in playlist.Nodes().OfType<XComment>())
             {
-                if (node is XElement { Name.LocalName: "Entry" } entry)
-                {
-                    yield return (entry, null);
-                }
-                else if (node is XComment comment && ReadDisabledEntry(comment) is { } disabled
-                         && disabled.Attribute("SoundName") is not null)
-                {
+                if (ReadDisabledEntry(comment) is { } disabled && disabled.Attribute("SoundName") is not null)
                     yield return (disabled, comment);
-                }
             }
         }
     }
@@ -198,12 +239,14 @@ public sealed class RadioStationEditor(XElement station)
     private static string DisabledMarkup(XElement entry) =>
         entry.ToString(SaveOptions.DisableFormatting).Replace("--", "&#45;&#45;", StringComparison.Ordinal);
 
-    internal void NormalizeDisabledEntries()
+    internal void RepairDisabledEntries()
     {
         if (!UsesMilliseconds) return;
-        foreach (var (element, comment) in TrackNodes())
+        foreach (var comment in MusicPlaylists.SelectMany(pl => pl.Nodes().OfType<XComment>()))
         {
-            if (comment is not null) comment.Value = DisabledMarkup(element);
+            var repaired = RadioInfo.EscapeRawAmpersands(comment.Value);
+            if (repaired != comment.Value && ReadDisabledEntry(comment)?.Attribute("SoundName") is not null)
+                comment.Value = repaired;
         }
     }
 
@@ -406,14 +449,14 @@ public sealed class RadioStationEditor(XElement station)
     }
 
     public RadioTrack AddCustom(string soundName, long sampleLength, int sampleRate, string? displayName, string? artist,
-        bool preserveMarkers = false)
+        bool preserveMarkers = false, int previousRate = 0)
     {
         if (!soundName.StartsWith(Naming.CustomPrefix, StringComparison.Ordinal))
         {
             throw new InvalidOperationException($"AddCustom expects a custom SoundName ('{Naming.CustomPrefix}...')");
         }
         if (!EditSamples(soundName, s => ConfigureCustom(s, soundName, sampleLength, sampleRate, displayName, artist,
-                preserveArtist: true, preserveMarkers: preserveMarkers)))
+                preserveArtist: true, preserveMarkers: preserveMarkers, previousRate: previousRate)))
         {
             var template = TrackSamples().FirstOrDefault()
                 ?? throw new InvalidOperationException("no template track to clone");
@@ -442,7 +485,7 @@ public sealed class RadioStationEditor(XElement station)
     }
 
     private void ConfigureCustom(XElement sample, string soundName, long sampleLength, int sampleRate, string? displayName,
-        string? artist, bool preserveArtist = false, bool preserveMarkers = false)
+        string? artist, bool preserveArtist = false, bool preserveMarkers = false, int previousRate = 0)
     {
         sample.SetAttributeValue("SoundName", soundName);
         if (displayName is not null)
@@ -460,7 +503,7 @@ public sealed class RadioStationEditor(XElement station)
             sample.SetAttributeValue("IsXCloudModeSafe", "true");
         }
         sample.SetAttributeValue("Replaced", null);
-        SetAudioTiming(sample, sampleLength, sampleRate, preserveMarkers);
+        SetAudioTiming(sample, sampleLength, sampleRate, preserveMarkers, previousRate);
     }
 
     public static readonly string[] MarkerNames =
@@ -691,22 +734,36 @@ public sealed class RadioStationEditor(XElement station)
         return EditSamples(soundName, sample => ApplyCustomMarkers(sample, sampleLength, UsesMilliseconds, sampleRate, UsesTrackBreakDown));
     }
 
-    public bool ApplyReplacement(string soundName, long sampleLength, int sampleRate, bool preserveMarkers = false)
+    public bool ApplyReplacement(string soundName, long sampleLength, int sampleRate, bool preserveMarkers = false, int previousRate = 0)
     {
         return EditSamples(soundName, sample =>
         {
             sample.SetAttributeValue("Replaced", "true");
-            SetAudioTiming(sample, sampleLength, sampleRate, preserveMarkers);
+            SetAudioTiming(sample, sampleLength, sampleRate, preserveMarkers, previousRate);
         });
     }
 
-    private void SetAudioTiming(XElement sample, long sampleLength, int sampleRate, bool preserveMarkers)
+    internal bool RestoreSharedTiming(string soundName, long frames, int rate, bool replaced)
+    {
+        return EditSamples(soundName, sample =>
+        {
+            if ((long?)sample.Attribute("SampleLength") == XmlLength(frames, rate)
+                && (UsesMilliseconds || (int?)sample.Attribute("SampleRate") == rate)
+                && !replaced && (string?)sample.Attribute("Replaced") != "true") return;
+
+            SetAudioTiming(sample, frames, rate, preserveMarkers: true);
+            sample.SetAttributeValue("Replaced", replaced ? "true" : null);
+        });
+    }
+
+    private void SetAudioTiming(XElement sample, long sampleLength, int sampleRate, bool preserveMarkers, int previousRate = 0)
     {
         var xmlLength = XmlLength(sampleLength, sampleRate);
         var milliseconds = UsesMilliseconds;
         if (preserveMarkers)
         {
-            var oldRate = (int?) sample.Attribute("SampleRate") ?? sampleRate;
+            var xmlRate = (int?)sample.Attribute("SampleRate");
+            var oldRate = xmlRate is > 0 ? xmlRate.Value : previousRate;
             var rescale = !milliseconds && oldRate > 0 && sampleRate > 0 && oldRate != sampleRate;
             var last = milliseconds ? xmlLength : Math.Max(0, xmlLength - 1);
             var positions = sample.Attributes().Where(a => MarkerNames.Contains(a.Name.LocalName))
@@ -764,7 +821,7 @@ public sealed class RadioStationEditor(XElement station)
         return UsesMilliseconds && sampleRate > 0 ? ScalePosition(sampleLength, sampleRate, 1000) : sampleLength;
     }
 
-    private static long ScalePosition(long position, int sourceRate, int destinationRate) =>
+    internal static long ScalePosition(long position, int sourceRate, int destinationRate) =>
         position < 0 ? position : checked((long) Math.Round(position * (decimal) destinationRate / sourceRate, MidpointRounding.AwayFromZero));
 
     private static void ApplyCustomMarkers(XElement sample, long sampleLength, bool usesMilliseconds, int sampleRate = 0,
@@ -1068,6 +1125,38 @@ public sealed class RadioStationEditor(XElement station)
         XComment comment => new XComment(comment.Value),
         _ => throw new InvalidOperationException("Unsupported playlist node."),
     };
+
+    internal void RestorePlaylistOrderFrom(RadioStationEditor reference, ILookup<string, string> restoredNames)
+    {
+        var nameAttribute = UsesMilliseconds ? "SoundName" : "Name";
+        string? EntryName(XNode node) => node switch
+        {
+            XElement entry when entry.Name == "Entry" => (string?)entry.Attribute(nameAttribute),
+            XComment comment => (string?)ReadDisabledEntry(comment)?.Attribute(nameAttribute),
+            _ => null,
+        };
+
+        var targets = MusicPlaylists.ToLookup(pl => (string?)pl.Attribute("Type"));
+        foreach (var group in reference.MusicPlaylists.GroupBy(pl => (string?)pl.Attribute("Type")))
+        foreach (var (source, target) in group.Zip(targets[group.Key]))
+        {
+            var current = target.Nodes().ToArray();
+            var byName = current.Select(node => (Name: EntryName(node), Node: node))
+                .Where(entry => entry.Name is not null).GroupBy(entry => entry.Name!, entry => entry.Node)
+                .ToDictionary(entries => entries.Key, entries => new Queue<XNode>(entries));
+            var ordered = new List<XNode>();
+            foreach (var name in source.Nodes().Select(EntryName).OfType<string>())
+            {
+                foreach (var targetName in restoredNames[name].DefaultIfEmpty(name))
+                    if (byName.TryGetValue(targetName, out var entries) && entries.TryDequeue(out var entry))
+                        ordered.Add(entry);
+            }
+
+            var matched = ordered.ToHashSet();
+            foreach (var (slot, next) in current.Where(matched.Contains).Zip(ordered))
+                if (slot != next) slot.ReplaceWith(CopyPlaylistNode(next));
+        }
+    }
 
     private static void SyncModernPlaylist(XElement target, XElement? source, string soundName)
     {

@@ -26,7 +26,7 @@ public sealed record BuildItem(
     bool PreserveMarkers = false);
 
 public sealed record AddedSample(string SoundName, long Frames, int SampleRate, string? DisplayName, string? Artist,
-    bool Enabled, bool IsReplacement = false, bool? ReplaceMetadata = null, bool PreserveMarkers = false);
+    bool Enabled, bool IsReplacement = false, bool? ReplaceMetadata = null, bool PreserveMarkers = false, int PreviousSampleRate = 0);
 
 public static class BankBuildService
 {
@@ -61,12 +61,12 @@ public static class BankBuildService
 
     internal static Task<IReadOnlyList<AddedSample>> BuildToStageAsync(
         string sourcePath, string stagePath, IReadOnlyList<BuildItem> items,
-        AppSettings settings, Action<string>? log, Action<string>? progress, bool verbose, bool useBackupSources, CancellationToken ct = default) =>
-        PrepareBankFileAsync(sourcePath, stagePath, items, settings, log, progress, verbose, useBackupSources, ct, stagePath + ".tmp");
+        AppSettings settings, Action<string>? log, Action<string>? progress, bool verbose, bool useBackupSources, CancellationToken ct = default, string? originalPath = null) =>
+        PrepareBankFileAsync(sourcePath, stagePath, items, settings, log, progress, verbose, useBackupSources, ct, stagePath + ".tmp", originalPath);
 
     private static async Task<IReadOnlyList<AddedSample>> PrepareBankFileAsync(
         string sourcePath, string outPath, IReadOnlyList<BuildItem> items, AppSettings settings, Action<string>? log,
-        Action<string>? progress, bool verbose, bool useBackupSources, CancellationToken ct, string? stagedOutput = null)
+        Action<string>? progress, bool verbose, bool useBackupSources, CancellationToken ct, string? stagedOutput = null, string? originalPath = null)
     {
         ct.ThrowIfCancellationRequested();
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -110,7 +110,7 @@ public static class BankBuildService
                     bytes = new FileInfo(tool).Length, sha256 = HashRange(tool, 0, new FileInfo(tool).Length, ct) });
             }
             var result = await BuildCoreAsync(sourcePath, sourceStream, stagedOutput, items, settings, skel,
-                workDir, buildLog, progress, verbose, useBackupSources, ct)
+                workDir, buildLog, progress, verbose, useBackupSources, ct, originalPath)
                 .ConfigureAwait(false);
             if (verbose) Diagnostic(buildLog, "build.publish.start", new { source = stagedOutput, destination = outPath });
             ct.ThrowIfCancellationRequested();
@@ -134,10 +134,10 @@ public static class BankBuildService
     private static async Task<IReadOnlyList<AddedSample>> BuildCoreAsync(
         string sourcePath, Stream sourceStream, string outPath, IReadOnlyList<BuildItem> items, AppSettings settings,
         FevBank.BankSkeleton skel, string workDir, Action<string>? log,
-        Action<string>? progress, bool verbose, bool useBackupSources, CancellationToken ct)
+        Action<string>? progress, bool verbose, bool useBackupSources, CancellationToken ct, string? originalPath)
     {
         var source = skel.Empty ? null : ReadSource(sourcePath, skel);
-        var bakPath = sourcePath + ".bak";
+        var bakPath = originalPath ?? sourcePath + ".bak";
         using var backupStream = items.Any(item => item.RestoreFromBak) ? File.OpenRead(bakPath) : null;
         BankSource? backup = null;
         if (backupStream is not null)
@@ -379,7 +379,8 @@ public static class BankBuildService
                     var sample = prepared[i];
                     added[i] = new AddedSample(item.SoundName, sample.Frames, sample.SampleRate,
                         item.DisplayName, item.Artist, item.Enabled, item.IsReplacement || item.RestoreFromBak,
-                        item.ReplaceMetadata, item.PreserveMarkers);
+                        item.ReplaceMetadata, item.PreserveMarkers,
+                        source is not null && source.Indices.TryGetValue(BankIdFor(item), out var priorIndex) ? source.Samples[priorIndex].SampleRate : 0);
                 }
                 var completed = Interlocked.Increment(ref done);
                 Diagnostic(trackLog, "track.ok", new { elapsedMs = trackTimer.ElapsedMilliseconds });
@@ -772,12 +773,24 @@ public static class BankBuildService
 
     private static PreparedSample ReadPreparedSample(string path, int targetMode, CancellationToken ct)
     {
-        var region = ReadFsb5HeaderRegion(path);
-        var mode = BinaryPrimitives.ReadUInt32LittleEndian(region.AsSpan(24));
+        var (header, sample, dataStart) = ReadSingleFsb(path);
+        var mode = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(24));
         if (mode != targetMode)
         {
             throw new InvalidDataException($"FSB5 codec mode {mode} does not match target mode {targetMode}.");
         }
+        if (targetMode == 15)
+        {
+            AudioBuildValidation.ValidateVorbisPackets(path, dataStart + sample.DataOff, sample.DataLen,
+                sample.Frames, sample.Header, ct);
+        }
+        return new PreparedSample(header, sample.Header,
+            new FevBank.DataRef(path, dataStart + sample.DataOff, sample.DataLen), sample.Frames, sample.SampleRate, sample.Channels);
+    }
+
+    internal static (byte[] Header, Fsb5.SampleLayout Sample, long DataStart) ReadSingleFsb(string path)
+    {
+        var region = ReadFsb5HeaderRegion(path);
         var (header, samples) = Fsb5.ReadLayout(region);
         if (samples.Count != 1) throw new InvalidDataException($"Expected a single-sample FSB5, found {samples.Count}: {Path.GetFileName(path)}");
         var sample = samples[0];
@@ -791,13 +804,7 @@ public static class BankBuildService
         {
             throw new InvalidDataException("FSB5 sample data region is invalid.");
         }
-        if (targetMode == 15)
-        {
-            AudioBuildValidation.ValidateVorbisPackets(path, dataStart + sample.DataOff, sample.DataLen,
-                sample.Frames, sample.Header, ct);
-        }
-        return new PreparedSample(header, sample.Header,
-            new FevBank.DataRef(path, dataStart + sample.DataOff, sample.DataLen), sample.Frames, sample.SampleRate, sample.Channels);
+        return (header, sample, dataStart);
     }
 
     private sealed class FsbSourceLocks : IDisposable

@@ -18,6 +18,9 @@ internal static class AzimuthPackChecks
              new BuildItem("AUDIT_KEEP", true, audio, "Keep original", "Keep artist", null, true)],
             new AppSettings { LoudnessNormalize = false });
         var frames = FevBank.ReadTrackInfoFromFile(encoded).First().Frames;
+        await CheckShuffleRestoreAsync(root, encoded, frames);
+        await CheckOverlayBackupAsync(root, empty, encoded, frames);
+        await CheckBorrowedStationRestoreAsync(root, empty, encoded, frames);
         await CheckEmptyVariantAndLocalPlaybackAsync(root, empty, encoded, audio, frames);
         var fixtures = new Dictionary<int, (string Game, string Bank, string Xml)>();
         foreach (var version in new[] { 2, 3 })
@@ -114,6 +117,47 @@ internal static class AzimuthPackChecks
         Console.WriteLine("Verified FH2/FH3 Azimuth pack and backup roundtrips in both directions: raw and FSB audio, replacement/addition, localized metadata, native units, disabled tracks and encoded byte identity.");
     }
 
+    private static async Task CheckShuffleRestoreAsync(string root, string encoded, long frames)
+    {
+        var game = Directory.CreateDirectory(Path.Combine(root, "shuffle-restore-FH2")).FullName;
+        const string bankName = "HZ2_MX_Radio_01_Tracks";
+        var bank = Path.Combine(game, bankName + ".bank");
+        File.Copy(encoded, bank);
+        var en = Path.Combine(game, "RadioInfo_EN.xml");
+        var fr = Path.Combine(game, "RadioInfo_FR.xml");
+        WriteRadio(en, 2, bankName, frames);
+        var doc = XDocument.Load(en);
+        var other = XElement.Parse("""
+            <RadioStation Number="2" Name="Other"><Playlist Type="FreeroamTracks">
+              <!--  <Entry SoundName='Quiet' DisplayName='R&B'/>  -->
+            </Playlist></RadioStation>
+            """);
+        doc.Descendants("RadioStation").Single().AddAfterSelf(other);
+        doc.Save(en);
+        var list = doc.Descendants("Playlist").First();
+        list.ReplaceNodes(list.Nodes().Reverse().ToArray());
+        doc.Save(fr);
+        var vm = CreateVm(game, Path.GetFileName(en));
+        try
+        {
+            var station = RadioCatalog.Build(game, RadioInfo.Load(en)).Single(s => s.Number == 1);
+            var tracks = BankReader.ReadTracks(bank, RadioInfo.Load(en), 1).Tracks.Select(Item).ToList();
+            var resources = typeof(GameScanner).GetMethod("ReadRadioResources",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, [game]);
+            await (Task)Method("BuildGameFilesAsync").Invoke(vm, [game, station, bankName, bank, en,
+                new[] { Path.GetFileName(fr) }, resources, tracks, vm.Settings, (Action<string>)(_ => { }), CancellationToken.None, null])!;
+            string Effective(string path) => GameScanner.RadioInfoPathByFile(game, Path.GetFileName(path))!;
+            Check(PlaylistOrder(Effective(en), 2).Take(2).SequenceEqual(PlaylistOrder(Effective(fr), 2).Take(2)),
+                "The build did not publish the shuffled order.");
+            foreach (var path in new[] { en, fr })
+                Check(XNode.DeepEquals(other, XDocument.Load(Effective(path)).Descendants("RadioStation").Last()),
+                    "Publishing a shuffle modified a neighboring station.");
+            BackupService.RestoreStation(game, station);
+            Check(Effective(en) == en && Effective(fr) == fr, "Restoring a shuffle left an unnecessary XML override.");
+        }
+        finally { ReleaseVm(vm); }
+    }
+
     private static async Task CheckBackupsAsync(string game, string bank, string xml, string builtBank, string builtXml,
         string root, int version)
     {
@@ -129,6 +173,14 @@ internal static class AzimuthPackChecks
             var localized = RadioInfo.Load(french);
             localized.StationByNumber(1)!.SetSampleMeta("AUDIT_KEEP", "Localized & <title> --", "Localized artist");
             localized.Save(french);
+            foreach (var path in new[] { xml, french })
+            {
+                var doc = XDocument.Load(path);
+                var lists = doc.Descendants(version == 2 ? "Playlist" : "PlayList").ToArray();
+                var list = path == xml ? lists[0] : lists[1];
+                list.ReplaceNodes(list.Nodes().Reverse().ToArray());
+                doc.Save(path);
+            }
             var radio = RadioInfo.Load(xml);
             var station = RadioCatalog.Build(game, radio).Single();
             var read = BankReader.ReadTracks(bank, radio, 1).Tracks;
@@ -149,15 +201,18 @@ internal static class AzimuthPackChecks
             var result = await StationBackupService.RestoreAsync(backup, game,
                 new AppSettings { LoudnessNormalize = true, TargetLufs = -30, VorbisQuality = 30 });
             Check(result.Banks == 1 && result.Langs == 2, "Manual backup restore lost a bank or localization.");
-            var restored = BankState(bank);
+            var restored = BankState(GameScanner.BankPath(game, station.BankName("Tracks"))!);
             Check(state.Count == restored.Count && state.All(p => restored.TryGetValue(p.Key, out var found) && found == p.Value),
                 "Manual backup restore changed encoded audio or STBL identities.");
-            var meta = RadioInfo.Load(french).StationByNumber(1)!.GetSampleMeta("AUDIT_KEEP")!.Value;
+            string Effective(string path) => GameScanner.RadioInfoPathByFile(game, Path.GetFileName(path))!;
+            var meta = RadioInfo.Load(Effective(french)).StationByNumber(1)!.GetSampleMeta("AUDIT_KEEP")!.Value;
             Check(meta.DisplayName == "Localized & <title> --" && meta.Artist == "Localized artist",
                 $"FH{version} backup replaced localized original metadata with the reference language.");
             foreach (var path in new[] { xml, french })
             {
-                var editor = RadioInfo.Load(path).StationByNumber(1)!;
+                var editor = RadioInfo.Load(Effective(path)).StationByNumber(1)!;
+                Check(PlaylistOrder(path, version).SequenceEqual(PlaylistOrder(Effective(path), version)),
+                    $"FH{version} backup changed the saved playlist order in {Path.GetFileName(path)}.");
                 Check(string.IsNullOrEmpty(editor.GetSampleMeta("AUDIT_NATIVE")!.Value.Artist),
                     "Backup restore reintroduced the old artist for untagged replacement audio.");
                 Check(read.All(t => editor.ReadTracks().Single(r => r.SoundName == t.SoundName).Enabled == t.Enabled),
@@ -169,12 +224,12 @@ internal static class AzimuthPackChecks
             try
             {
                 await StationBackupService.RestoreAsync(pending, game, new AppSettings { LoudnessNormalize = false });
-                Check(new[] { xml, french }.All(path => RadioInfo.Load(path).StationByNumber(1)!.GetSampleMeta("AUDIT_KEEP")!.Value.DisplayName == "Pending & title")
-                    && RadioInfo.Load(french).StationByNumber(1)!.GetSampleMeta("AUDIT_KEEP")!.Value.Artist == "Localized artist",
+                Check(new[] { xml, french }.All(path => RadioInfo.Load(Effective(path)).StationByNumber(1)!.GetSampleMeta("AUDIT_KEEP")!.Value.DisplayName == "Pending & title")
+                    && RadioInfo.Load(Effective(french)).StationByNumber(1)!.GetSampleMeta("AUDIT_KEEP")!.Value.Artist == "Localized artist",
                     "Restoring staged title changes overwrote an unchanged localized artist.");
             }
             finally { StationBackupService.Delete(pending); }
-            CheckBackupCreationFailures(root, game, bank, french, station, sources);
+            CheckBackupCreationFailures(root, game, GameScanner.BankPath(game, station.BankName("Tracks"))!, Effective(french), station, sources);
             File.Copy(bank, bank + ".bak", overwrite: true);
             File.Copy(xml, xml + ".bak", overwrite: true);
             File.Copy(french, french + ".bak", overwrite: true);
@@ -184,10 +239,13 @@ internal static class AzimuthPackChecks
             Check(originalRestore.Banks == 1 && originalRestore.Langs == 2 && File.ReadAllBytes(bank).SequenceEqual(savedBank),
                 "Original station backup restore changed encoded audio.");
             File.WriteAllText(bank, "damaged bank");
+            var savedXml = File.ReadAllBytes(xml);
+            File.WriteAllBytes(bank + ".bak", savedBank);
+            File.WriteAllBytes(xml + ".bak", savedXml);
             File.WriteAllText(xml, "damaged XML");
             var all = BackupService.Restore(game);
             Check(all.Restored == 2 && all.Failed == 0 && File.ReadAllBytes(bank).SequenceEqual(savedBank)
-                && File.ReadAllBytes(xml).SequenceEqual(File.ReadAllBytes(xml + ".bak")),
+                && File.ReadAllBytes(xml).SequenceEqual(savedXml) && !File.Exists(xml + ".bak"),
                 "Full original restore could not recover malformed bank/XML files.");
             await CheckRenamedRestoreAsync(game, bank, xml, french, station, sources, version);
         }
@@ -218,16 +276,25 @@ internal static class AzimuthPackChecks
             File.Copy(bank, sibling);
             UwpBuildChecks.WriteTemplate(bank);
             await StationBackupService.RestoreAsync(backup, game, new AppSettings { LoudnessNormalize = false });
-            var restored = FevBank.ReadTrackInfoFromFile(bank);
-            var audio = BankState(bank);
+            var effective = GameScanner.BankPath(game, station.BankName("Tracks"))!;
+            var restored = FevBank.ReadTrackInfoFromFile(effective);
+            var audio = BankState(effective);
             Check(restored.Count == sources.Length && sources.All(track =>
             {
                 var id = restored.Single(sample => sample.Index == track.SubIndex).Id;
                 return (track.IsCustom ? id != track.BankId : id == track.BankId) && original[track.BankId!.Value] == audio[id];
             }), "Restoring into an empty bank lost a sample, changed its audio or used the wrong ID.");
             var actualId = restored.Single(sample => sample.Index == custom.SubIndex).Id;
-            var enTrack = RadioInfo.Load(xml).StationByNumber(1)!.ReadTracks().Single(t => Lookup.SoundNameToId(t.SoundName) == actualId);
-            var frEditor = RadioInfo.Load(french).StationByNumber(1)!;
+            var xmlById = RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, Path.GetFileName(xml))!)
+                .StationByNumber(1)!.ReadTracks().ToDictionary(track => Lookup.SoundNameToId(track.SoundName));
+            var namesByIndex = restored.ToDictionary(sample => sample.Index, sample => xmlById[sample.Id].SoundName);
+            var restoredNames = sources.ToDictionary(track => track.SoundName, track => namesByIndex[track.SubIndex]);
+            foreach (var path in new[] { xml, french })
+                Check(PlaylistOrder(path, version, restoredNames).SequenceEqual(
+                    PlaylistOrder(GameScanner.RadioInfoPathByFile(game, Path.GetFileName(path))!, version)),
+                    "Renaming a custom track changed its archived playlist position.");
+            var enTrack = xmlById[actualId];
+            var frEditor = RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, Path.GetFileName(french))!).StationByNumber(1)!;
             var frTrack = frEditor.ReadTracks().Single(t => t.SoundName == enTrack.SoundName);
             Check(frTrack.Enabled != enTrack.Enabled && enTrack.Enabled == custom.Enabled
                 && frEditor.GetMarkers(frTrack.SoundName, 48000)!["TrackStart"] == 4800
@@ -237,9 +304,142 @@ internal static class AzimuthPackChecks
         }
         finally
         {
+            BackupService.Restore(game);
             File.Delete(sibling);
             StationBackupService.Delete(backup);
         }
+    }
+
+    private static async Task CheckOverlayBackupAsync(string root, string empty, string encoded, long frames)
+    {
+        var game = Path.Combine(root, "overlay-backup");
+        var media = Directory.CreateDirectory(Path.Combine(game, "media", "Audio")).FullName;
+        var pc = Directory.CreateDirectory(Path.Combine(game, "MediaPC", "Audio")).FullName;
+        File.WriteAllBytes(Path.Combine(game, "ForzaHorizon6.exe"), []);
+        const string extra = "R1_Tracks_CU1";
+        var companion = Path.Combine(media, extra + ".bank");
+        var addedBank = Path.Combine(pc, extra + ".assets.bank");
+        var addedEmpty = Path.Combine(pc, "R1_Tracks_CU2.bank");
+        File.Copy(empty, Path.Combine(media, "R1_Tracks.bank"));
+        File.Copy(empty, companion);
+        File.Copy(encoded, addedBank);
+        File.Copy(empty, addedEmpty);
+        var english = Path.Combine(media, "RadioInfo_EN.xml");
+        var french = Path.Combine(pc, "RadioInfo_FR.xml");
+        WriteRadio(english, 3, extra, frames);
+        var radio = RadioInfo.Load(english);
+        radio.StationByNumber(1)!.SetSampleMeta("AUDIT_NATIVE", "Titre local", null);
+        var station = RadioCatalog.Build(game, radio).Single();
+        var retired = new XElement(radio.Document.Descendants("RadioStation").Single());
+        retired.SetAttributeValue("Number", 2);
+        radio.Document.Descendants("RadioStation").Single().AddAfterSelf(retired);
+        radio.Save(french);
+        var entry = StationBackupService.Create("Overlay roundtrip", game, station, "Tracks", []);
+        try
+        {
+            var saved = entry.Manifest;
+            Check(saved.OverlayFiles.Count == 3 && new FileInfo(Path.Combine(entry.Folder, "templates", extra + ".assets.bank")).Length
+                < new FileInfo(encoded).Length, "Missing or untrimmed overlay templates.");
+            BackupService.Restore(game);
+            Check(!File.Exists(french) && !File.Exists(addedBank) && StationBackupService.Matches(saved, game, station),
+                "Reset made the manual backup unavailable.");
+            var template = Path.Combine(entry.Folder, "templates", extra + ".assets.bank");
+            File.Move(template, template + ".saved");
+            try
+            {
+                await StationBackupService.RestoreAsync(entry, game, new AppSettings { LoudnessNormalize = false });
+                throw new InvalidOperationException("Restore accepted a missing bank template.");
+            }
+            catch (FileNotFoundException)
+            {
+                Check(!File.Exists(french) && !File.Exists(addedBank) && !File.Exists(addedEmpty)
+                    && File.ReadAllBytes(companion).SequenceEqual(File.ReadAllBytes(empty)),
+                    "An incomplete archive changed game resources.");
+            }
+            finally { File.Move(template + ".saved", template); }
+
+            var german = Path.Combine(pc, "RadioInfo_DE.xml");
+            var newer = RadioInfo.Load(english);
+            var germanStation = newer.StationByNumber(1)!;
+            germanStation.SetSampleMeta("AUDIT_KEEP", "Lokaler Titel", "Lokaler Artist");
+            germanStation.ReconcileTracks(new HashSet<ulong> { Lookup.SoundNameToId("AUDIT_KEEP") }, Lookup.SoundNameToId);
+            newer.Save(german);
+            var restored = await StationBackupService.RestoreAsync(entry, game, new AppSettings { LoudnessNormalize = false });
+            Check(RadioInfo.Load(french).StationByNumber(2) is null, "Recreating a locale revived another archived station.");
+            var restoredGerman = RadioInfo.Load(german).StationByNumber(1)!;
+            Check(restoredGerman.GetSampleMeta("AUDIT_NATIVE")?.DisplayName == "Original & title"
+                && restoredGerman.GetSampleMeta("AUDIT_KEEP") == ("Lokaler Titel", "Lokaler Artist"),
+                "Restoring into a new locale lost an archived track or overwrote its local metadata.");
+            Check(restored.Banks == 2 && File.Exists(addedEmpty) && File.ReadAllBytes(companion).SequenceEqual(File.ReadAllBytes(empty))
+                && FevBank.ReadSkeleton(addedBank).Mode == FevBank.ReadSkeleton(encoded).Mode
+                && FevBank.ReadStblIdsFromFile(addedBank).SetEquals(FevBank.ReadStblIdsFromFile(encoded))
+                && TrackPack.ExtractSampleFsb(addedBank, 0).SequenceEqual(TrackPack.ExtractSampleFsb(encoded, 0))
+                && RadioInfo.Load(french).StationByNumber(1)!.GetSampleMeta("AUDIT_NATIVE")!.Value.DisplayName == "Titre local",
+                "Restore did not recreate the overlay banks and French metadata.");
+            File.Delete(french);
+            saved.OverlayFiles.Remove("RadioInfo_FR.xml");
+            await StationBackupService.RestoreAsync(entry, game, new AppSettings { LoudnessNormalize = false });
+            Check(RadioInfo.Load(french).StationByNumber(1)!.GetSampleMeta("AUDIT_NATIVE")!.Value.DisplayName == "Titre local",
+                "An older XML station snapshot was silently skipped.");
+        }
+        finally { StationBackupService.Delete(entry); }
+    }
+
+    private static async Task CheckBorrowedStationRestoreAsync(string root, string empty, string encoded, long frames)
+    {
+        var game = Path.Combine(root, "borrowed-restore");
+        var media = Directory.CreateDirectory(Path.Combine(game, "media", "Audio")).FullName;
+        var pc = Directory.CreateDirectory(Path.Combine(game, "MediaPC", "Audio")).FullName;
+        File.WriteAllBytes(Path.Combine(game, "ForzaHorizon6.exe"), []);
+        File.Copy(encoded, Path.Combine(media, "R1_Tracks.bank"));
+        File.Copy(empty, Path.Combine(media, "R2_Tracks.bank"));
+        var overrideBank = Path.Combine(pc, "R1_Tracks.bank");
+        File.Copy(empty, overrideBank);
+        var english = Path.Combine(media, "RadioInfo_EN.xml");
+        WriteRadio(english, 3, "R1_Tracks", frames);
+        var original = RadioInfo.Load(english);
+        var owner = original.Document.Descendants("RadioStation").Single();
+        var neighbor = new XElement(owner);
+        neighbor.SetAttributeValue("Number", 2);
+        owner.AddAfterSelf(neighbor);
+        original.StationByNumber(2)!.RegisterBank("R2_Tracks");
+        original.Save(english);
+        var stations = RadioCatalog.Build(game, original);
+        var installed = RadioInfo.Load(english);
+        installed.Document.Descendants("Sample").Remove();
+        installed.Document.Descendants("Entry").Remove();
+        var overlayXml = Path.Combine(pc, "RadioInfo_EN.xml");
+        installed.Save(overlayXml);
+        var borrower = stations.Single(s => s.Number == 2);
+        var ownBank = Path.Combine(media, "R2_Tracks.bank");
+        File.WriteAllText(ownBank, "incomplete bank");
+        var before = File.ReadAllBytes(overlayXml);
+        try
+        {
+            BackupService.RestoreStation(game, borrower);
+            throw new InvalidOperationException("An unverifiable shared playlist was published.");
+        }
+        catch (IOException ex) when (ex.Message.Contains(ownBank, StringComparison.OrdinalIgnoreCase))
+        {
+            Check(File.ReadAllBytes(overlayXml).SequenceEqual(before), "Failed verification changed the live XML.");
+        }
+        File.Copy(empty, ownBank, overwrite: true);
+        BackupService.RestoreStation(game, borrower);
+        Check(RadioInfo.Load(overlayXml).StationByNumber(2)!.ReadTracks().Count == 0 && File.Exists(overrideBank),
+            "Restoring the borrower reintroduced a track absent from its shared bank.");
+
+        var wav = Path.Combine(root, "longer-shared.wav");
+        WriteWave(wav, 4);
+        var added = (await BankBuildService.BuildToFileAsync(empty, overrideBank,
+            [new BuildItem("AUDIT_NATIVE", true, wav, null, null, null, true)], new AppSettings { LoudnessNormalize = false })).Single();
+        var french = Path.Combine(pc, "RadioInfo_FR.xml");
+        var localized = RadioInfo.Load(english);
+        foreach (var n in new[] { 1, 2 }) localized.StationByNumber(n)!.ApplyReplacement("AUDIT_NATIVE", added.Frames, added.SampleRate);
+        localized.Save(french);
+        BackupService.RestoreStation(game, stations.Single(s => s.Number == 1));
+        var remaining = RadioInfo.Load(french).StationByNumber(2)!.ReadTracks().Single(t => t.SoundName == "AUDIT_NATIVE");
+        Check(frames < added.Frames && remaining.SampleLength == frames && !remaining.Replaced
+            && remaining.Markers!["End"] < frames, "Overlay-only locale retained timing from a removed shared bank.");
     }
 
     private static async Task CheckEmptyVariantAndLocalPlaybackAsync(string root, string empty, string encoded, string audio, long frames)
@@ -280,11 +480,44 @@ internal static class AzimuthPackChecks
             modified.StationByNumber(1)!.AddCustom(custom, added.Frames, added.SampleRate, added.DisplayName, null);
             modified.Save(en);
 
+            var de = Path.Combine(game, "RadioInfo_DE.xml");
+            File.Copy(fr, de);
+            foreach (var locale in new[] { en, fr, de })
+            {
+                var document = RadioInfo.Load(locale);
+                var owner = document.Document.Descendants("RadioStation").Single();
+                var neighbor = new XElement(owner);
+                neighbor.SetAttributeValue("Number", 2);
+                neighbor.Descendants("Sample").Single(sample => (string?)sample.Attribute("SoundName") == "AUDIT_KEEP")
+                    .Add(new XElement("BPM", new XAttribute("Value", 117)));
+                owner.AddAfterSelf(neighbor);
+                var shared = document.StationByNumber(2)!;
+                shared.RegisterBank("R1_Tracks_CU2");
+                if (shared.GetSampleMeta(custom) is null) shared.AddCustom(custom, added.Frames, added.SampleRate, null, null);
+                shared.ApplyReplacement("AUDIT_NATIVE", frames * 2, 48000, preserveMarkers: true);
+                shared.SetMarkers("AUDIT_NATIVE", new Dictionary<string, long> { ["TrackStart"] = 1234 }, 48000);
+                shared.SetSampleMeta("AUDIT_NATIVE", "Shared title", null);
+                shared.SetEnabled("AUDIT_NATIVE", false);
+                if (locale == de) owner.Remove();
+                document.Save(locale);
+            }
             var restored = await StationBackupService.RestoreAsync(backup, game, settings);
-            Check(restored.Banks == 2 && FevBank.ReadSkeleton(variant).Stbl.Count == 0
-                && RadioInfo.Load(en).StationByNumber(1)!.ReadTracks().All(t => t.SoundName != custom),
+            foreach (var file in new[] { "RadioInfo_EN.xml", "RadioInfo_FR.xml", "RadioInfo_DE.xml" })
+            {
+                var document = RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, file)!);
+                var shared = document.StationByNumber(2)!.ReadTracks();
+                var sharedNode = document.Document.Descendants("RadioStation").Single(node => (int?)node.Attribute("Number") == 2);
+                Check(sharedNode.Descendants("BPM").Any(node => (int?)node.Attribute("Value") == 117),
+                    "Manual restore removed the tempo from an unchanged shared track.");
+                var track = shared.Single(t => t.SoundName == "AUDIT_NATIVE");
+                Check(shared.All(t => t.SoundName != custom) && track.SampleLength == frames && !track.Enabled
+                    && track.DisplayName == "Shared title" && track.Markers!["TrackStart"] == 1234,
+                    "Manual restore left shared audio stale or overwrote station-specific metadata.");
+            }
+            Check(restored.Banks == 2 && FevBank.ReadSkeleton(GameScanner.BankPath(game, "R1_Tracks_CU2")!).Stbl.Count == 0
+                && RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, "RadioInfo_EN.xml")!).StationByNumber(1)!.ReadTracks().All(t => t.SoundName != custom),
                 "Manual restore left audio or XML in a previously empty variant.");
-            var saved = RadioInfo.Load(fr).StationByNumber(1)!.ReadTracks().Single(t => t.SoundName == "AUDIT_NATIVE");
+            var saved = RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, "RadioInfo_FR.xml")!).StationByNumber(1)!.ReadTracks().Single(t => t.SoundName == "AUDIT_NATIVE");
             Check(!saved.Enabled && saved.Markers!["TrackStart"] == 8200,
                 "Manual restore overrode locale-specific markers or playlist state.");
         }
@@ -300,11 +533,15 @@ internal static class AzimuthPackChecks
         Set(vm, "_otherBanksActive", 20);
         Set(vm, "_loadedBankPath", bank);
         var result = BankReader.ReadTracks(bank, RadioInfo.Load(xml), station.Number);
+        foreach (var track in result.Tracks) vm.Tracks.Add(new TrackItemViewModel(track) { Title = "Edited title" });
         Set(vm, "_loadedBankSnapshot", typeof(BankReadResult).GetProperty("Snapshot",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(result)!);
         var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Set(vm, "_loudnessTask", pending.Task);
-        using var externalLock = File.OpenRead(xml);
+        var pc = Directory.CreateDirectory(Path.Combine(game, "mediapc")).FullName;
+        var overrideXml = Path.Combine(pc, Path.GetFileName(xml));
+        File.Copy(xml, overrideXml);
+        using var externalLock = File.OpenRead(overrideXml);
         using var measurement = File.OpenRead(bank);
         var build = vm.BuildAsync();
         try
@@ -318,6 +555,8 @@ internal static class AzimuthPackChecks
             pending.SetResult();
             await build.WaitAsync(TimeSpan.FromSeconds(10));
         }
+        externalLock.Dispose();
+        File.Delete(overrideXml);
         Check(!vm.IsBuilding && vm.PendingErrorDialog == FH6RB.Assets.Str.DlgFilesInUseBody,
             "Build ignored an external reader after waiting for the loudness measurement.");
     }
@@ -331,15 +570,44 @@ internal static class AzimuthPackChecks
         var backups = Path.Combine(testRoot, "backups");
         File.WriteAllText(inaccessible, "a file occupies the primary backup path");
         var create = typeof(StationBackupService).GetMethod(nameof(StationBackupService.Create),
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, null,
-            [typeof(string), typeof(string), typeof(StationInfo), typeof(string), typeof(IReadOnlyList<BackupTrackSource>),
-                typeof(string), typeof(Action<string>), typeof(string)], null)!;
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
         var log = new List<string>();
         BackupEntry Create(IReadOnlyList<BackupTrackSource> tracks, string destination) => (BackupEntry)create.Invoke(null,
-            ["Audit", game, station, "Tracks", tracks, destination, (Action<string>)log.Add, null])!;
+            ["Audit", game, station, "Tracks", tracks, destination, (Action<string>)log.Add, null, null])!;
+
+        var baseBank = Path.Combine(game, Path.GetFileName(bank));
+        Check(!string.Equals(baseBank, bank, StringComparison.OrdinalIgnoreCase), "Expected an active MediaPC bank.");
+        object Selection(string path)
+        {
+            var result = BankReader.ReadTracks(path, RadioInfo.Load(french), station.Number);
+            var snapshot = typeof(BankReadResult).GetProperty("Snapshot", System.Reflection.BindingFlags.NonPublic
+                | System.Reflection.BindingFlags.Instance)!.GetValue(result)!;
+            var stamp = snapshot.GetType().GetProperty("Stamp")!.GetValue(snapshot)!;
+            return Activator.CreateInstance(typeof(ValueTuple<,>).MakeGenericType(typeof(string), stamp.GetType()), path, stamp)!;
+        }
+        void CheckChangedBank(object selected)
+        {
+            try
+            {
+                create.Invoke(null, ["Stale bank", game, station, "Tracks", sources, backups, (Action<string>)log.Add, "EN", selected]);
+                throw new InvalidOperationException("A manual editor backup accepted a changed bank.");
+            }
+            catch (System.Reflection.TargetInvocationException ex) when (ex.InnerException is IOException error
+                && error.Message.Contains("since it was opened", StringComparison.Ordinal)) { }
+            Check(!Directory.EnumerateFileSystemEntries(backups).Any(), "A rejected backup left a published or partial archive.");
+        }
+        CheckChangedBank(Selection(baseBank));
+        var loaded = Selection(bank);
+        var originalTime = File.GetLastWriteTimeUtc(bank);
+        try
+        {
+            File.SetLastWriteTimeUtc(bank, originalTime.AddMinutes(-1));
+            CheckChangedBank(loaded);
+        }
+        finally { File.SetLastWriteTimeUtc(bank, originalTime); }
 
         CheckFailure(sources, inaccessible, inaccessible);
-        Check(Directory.GetFileSystemEntries(testRoot).SequenceEqual([inaccessible]),
+        Check(Directory.GetFileSystemEntries(testRoot).ToHashSet().SetEquals([inaccessible, backups]),
             "An inaccessible backup folder left unexpected files.");
 
         var localized = File.ReadAllBytes(french);
@@ -380,6 +648,19 @@ internal static class AzimuthPackChecks
             {
                 Check(error.Message.Contains(source, StringComparison.OrdinalIgnoreCase), "A backup failure omitted the file involved.");
             }
+        }
+    }
+
+    private static IEnumerable<(string? Type, string Name, bool Disabled)> PlaylistOrder(string path, int version,
+        IReadOnlyDictionary<string, string>? renamed = null)
+    {
+        var station = XDocument.Load(path).Descendants("RadioStation").Single(st => (int?)st.Attribute("Number") == 1);
+        foreach (var list in station.Elements(version == 2 ? "Playlist" : "PlayList"))
+        foreach (var node in list.Nodes())
+        {
+            var entry = node is XComment comment ? XElement.Parse(comment.Value) : node as XElement;
+            var name = (string?)entry?.Attribute(version == 2 ? "SoundName" : "Name");
+            if (name is not null) yield return ((string?)list.Attribute("Type"), renamed?.GetValueOrDefault(name, name) ?? name, node is XComment);
         }
     }
 

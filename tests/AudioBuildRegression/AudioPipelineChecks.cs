@@ -1,6 +1,9 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using FH6RB.ViewModels;
 using FH6RB.Core;
 using FH6RB.Services;
 
@@ -107,7 +110,44 @@ internal static class AudioPipelineChecks
         var pcm = AudioBuildValidation.Inspect(decoded);
         Check(pcm.SampleRate == 44100 && pcm.Channels == 6 && pcm.Frames == Fsb5.Parse(File.ReadAllBytes(encoded)).Samples[0].Frames
             && pcm.PeakDb[3] > -20, "Cross-codec import lost its native dimensions or the LFE signal.");
+        await CheckSampleRatesAsync(temp, output, encoded, tone, manual);
         Console.WriteLine("Verified Vorbis truncation rejection, native surround conversion, stream metadata, source identity and build cancellation.");
+    }
+
+    private static async Task CheckSampleRatesAsync(string temp, string bank, string encoded, string wave, AppSettings settings)
+    {
+        var name = Naming.MakeSoundName(506);
+        var xml = Path.Combine(temp, "rates.xml");
+        File.WriteAllText(xml, $"""
+            <Radio><RadioStation Number="1"><SampleList Type="Track"><Sample SoundName="{name}" SampleRate="48000"
+                SampleLength="96000" TrackStart="48000" DJDrop="-1" /></SampleList></RadioStation></Radio>
+            """);
+        var radio = RadioInfo.Load(xml);
+        var track = BankReader.ReadTracks(bank, radio, 1).Tracks.Single();
+        Check(track.SampleRate == 44100 && track.Markers!["TrackStart"] == 44100 && track.Markers["DJDrop"] == -1,
+            "The bank reader mixed XML and audio marker rates.");
+
+        var native = Fsb5.Parse(File.ReadAllBytes(encoded)).Samples.Single();
+        var vm = (MainWindowViewModel)RuntimeHelpers.GetUninitializedObject(typeof(MainWindowViewModel));
+        var target = new TrackItemViewModel(new RadioTrack { SoundName = name, Origin = TrackOrigin.Original, SampleRate = 48000 });
+        var entry = new PackTrack { File = Path.GetFileName(encoded), Markers = new() { ["TrackStart"] = 44100 } };
+        vm.StageImportedReplace(target, new ImportedPack(new PackManifest(), temp), entry);
+        Check(target.CreateBuildItem().MarkerSampleRate == native.SampleRate && target.SampleLength == native.Frames
+            && target.Markers!["TrackStart"] == 44100, "Import did not recover missing FSB timing.");
+        typeof(MainWindowViewModel).GetField("_baseBankMode", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(vm, 16);
+        var projected = (long)typeof(MainWindowViewModel).GetMethod("ProjectedTrackBytes", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(vm, [target, native.Frames / (double)native.SampleRate])!;
+        Check(projected == native.Header.Length + (native.Data.Length + 31L) / 32 * 32,
+            "FADPCM projection ignored native sample dimensions.");
+
+        var sample = radio.Document.Descendants("Sample").Single();
+        sample.Attribute("SampleRate")!.Remove();
+        sample.SetAttributeValue("TrackStart", 44100);
+        var added = (await BankBuildService.BuildToFileAsync(bank, Path.Combine(temp, "rate-replaced.bank"),
+            [new BuildItem(name, false, wave, null, null, null, true, IsReplacement: true, PreserveMarkers: true)], settings)).Single();
+        radio.StationByNumber(1)!.ApplyReplacement(name, added.Frames, added.SampleRate, added.PreserveMarkers, added.PreviousSampleRate);
+        Check(added.PreviousSampleRate == 44100 && added.SampleRate == 48000 && (long?)sample.Attribute("TrackStart") == 48000,
+            "Replacing a track with no XML rate shifted its marker.");
     }
 
     private static BuildItem Item(int id, string source) => new(Naming.MakeSoundName(id), true, source, null, null, null, true);

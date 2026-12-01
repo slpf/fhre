@@ -60,7 +60,7 @@ public static class BankReader
         Log.Line($"  FSB5 samples = {withAudio}" + (withAudio == 0 ? " (streamed/empty — durations unavailable)" : ""));
 
         var meta = new Dictionary<ulong, (string Sn, string? Dn, string? Ar)>();
-        var markersById = new Dictionary<ulong, Dictionary<string, long>>();
+        var markersById = new Dictionary<ulong, (int Rate, IReadOnlyDictionary<string, long> Positions)>();
         var replaced = new HashSet<ulong>();
         var enabled = new HashSet<ulong>();
         var station = radio?.StationByNumber(stationNumber);
@@ -77,7 +77,7 @@ public static class BankReader
                 if (track.Replaced) replaced.Add(id);
                 if (track.Markers is { Count: > 0 })
                 {
-                    markersById.TryAdd(id, track.Markers.ToDictionary(m => m.Key, m => m.Value));
+                    markersById.TryAdd(id, (track.SampleRate, track.Markers));
                 }
             }
 
@@ -109,13 +109,9 @@ public static class BankReader
             var hasMeta = meta.TryGetValue(t.Id, out var m);
             var soundName = hasMeta ? m.Sn : customName ?? $"sound_{t.Index}";
             var isCustom = soundName.StartsWith(Naming.CustomPrefix, StringComparison.Ordinal);
-            IReadOnlyDictionary<string, long>? markers = markersById.GetValueOrDefault(t.Id);
-            if (usesMilliseconds && hasAudio && markers is not null)
-            {
-                markers = markers.ToDictionary(m => m.Key,
-                    m => m.Value < 0 ? m.Value : checked((long) decimal.Round(m.Value * (decimal) t.SampleRate / 1000,
-                        0, MidpointRounding.AwayFromZero)));
-            }
+            var (xmlRate, markers) = markersById.GetValueOrDefault(t.Id);
+            if (markers is not null && hasAudio && xmlRate > 0 && xmlRate != t.SampleRate)
+                markers = markers.ToDictionary(m => m.Key, m => RadioStationEditor.ScalePosition(m.Value, xmlRate, t.SampleRate));
 
             result.Add(new RadioTrack
             {

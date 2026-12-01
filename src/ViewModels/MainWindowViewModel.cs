@@ -182,28 +182,16 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private string? _loadedBankPath;
     private BankFileSnapshot? _loadedBankSnapshot;
     public string? LoadedBankPath => _loadedBankPath;
+    internal BankFileStamp? LoadedBankStamp => _loadedBankSnapshot?.Stamp;
     internal int BankLoadGeneration => _loadGen;
     internal bool IsLoadedBankCurrent(int generation) =>
         generation == _loadGen && !IsLoading && !HasResourceError && _loadedBankPath is not null
         && _loadedSelection is { } loaded && loaded.Lang == SelectedLanguage
         && loaded.StationNumber == SelectedStation?.Number && loaded.Variant == SelectedVariant;
-    private int _restoreAvailabilityGeneration;
     public bool CanRestoreAll { get; private set; }
     internal bool HasValidGamePath { get; private set; }
     internal string? GameRecoveryError { get; private set; }
-    internal Task RestoreAvailability { get; private set; } = Task.CompletedTask;
     public long ProjectedTotalBytes => _projectedTotalBytes;
-
-    private async Task RefreshCanRestoreAllAsync()
-    {
-        var generation = ++_restoreAvailabilityGeneration;
-        var gamePath = Settings.GamePath;
-        var has = await Task.Run(() => BackupService.Has(gamePath));
-        if (generation != _restoreAvailabilityGeneration
-            || !string.Equals(gamePath, Settings.GamePath, StringComparison.OrdinalIgnoreCase)) return;
-
-        SetCanRestoreAll(has);
-    }
 
     internal void SetCanRestoreAll(bool available)
     {
@@ -339,7 +327,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
     {
         try
         {
-            if (GameFileTransaction.RecoverPending(gamePath)) validatedScan = null;
+            foreach (var folder in new[] { gamePath, GameScanner.MediaRoot(gamePath, false), GameScanner.MediaRoot(gamePath, true) }
+                         .Distinct(StringComparer.OrdinalIgnoreCase))
+                if (GameFileTransaction.RecoverPending(folder)) validatedScan = null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidDataException)
         {
@@ -380,7 +370,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
             _gameVersion = scan.Version;
             UpdatePlaylistMinimum();
             HasValidGamePath = scan.IsValid;
-            RestoreAvailability = RefreshCanRestoreAllAsync();
+            SetCanRestoreAll(scan.CanRestore);
 
             if (!scan.IsValid)
             {
@@ -661,9 +651,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     public Task ReloadAsync()
     {
-        _radioForFile = null;
-        _radio = null;
-        return LoadAsync();
+        return ReloadFromGameAsync();
     }
 
     private async Task LoadAsync()
@@ -763,25 +751,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private static int ReconcileStation(RadioStationEditor editor, GameScanner.RadioResources resources,
         Dictionary<string, HashSet<ulong>?> idsByBank, IReadOnlySet<ulong>? candidates = null)
     {
-        var union = new HashSet<ulong>();
-        foreach (var bank in editor.TrackBankNames())
-        {
-            if (!idsByBank.TryGetValue(bank, out var ids))
-            {
-                var path = resources.BankPath(bank);
-                ids = path is null ? null : FevBank.ReadCompleteStblIdsFromFile(path);
-                idsByBank.Add(bank, ids);
-            }
-
-            if (ids is null)
-            {
-                Log.Line($"reconcile: skipped because the track IDs for {bank} could not be verified");
-                return 0;
-            }
-            union.UnionWith(ids);
-        }
-
-        if (union.Count == 0 && candidates is null) return 0;
+        var union = resources.ReadStationIds(editor, idsByBank, Log.Line);
+        if (union is null || (union.Count == 0 && candidates is null)) return 0;
         return editor.ReconcileTracks(union, Lookup.SoundNameToId, Log.Line, candidates);
     }
 
@@ -867,14 +838,14 @@ public sealed partial class MainWindowViewModel : ObservableObject
             {
                 var dur = TrackDurationSeconds(t);
                 if (dur <= 0) continue;
-                added += BankSize.EncodedBytes(dur, _baseBankMode, ProjectedEncodingQuality(t));
+                added += ProjectedTrackBytes(t, dur);
                 n++;
             }
             else if (t.IsReplacing || t.RestoreFromBak)
             {
                 var dur = TrackDurationSeconds(t);
                 if (dur <= 0) continue;
-                added += BankSize.EncodedBytes(dur, _baseBankMode, ProjectedEncodingQuality(t));
+                added += ProjectedTrackBytes(t, dur);
 
                 if (t.BankBytes > 0)
                 {
@@ -894,6 +865,26 @@ public sealed partial class MainWindowViewModel : ObservableObject
         _sizeIsApprox = n > 0 || deletedBytes > 0;
         Log.Line($"projected bank size: {BankSize.Mb(_projectedTotalBytes)} total = base {BankSize.Mb(_baseBankSize)} + {BankSize.Mb(added)} - {BankSize.Mb(removed)} over {n} staged track(s)");
         Recount();
+    }
+
+    private long ProjectedTrackBytes(TrackItemViewModel track, double duration)
+    {
+        var path = track.UsesFileSource ? track.FileSource : track.RestoreFsbPath;
+        if (_baseBankMode == 16 && path?.EndsWith(".fsb", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            try
+            {
+                var (header, sample, _) = BankBuildService.ReadSingleFsb(path);
+                if (BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(24)) == 16)
+                    return sample.Header.Length + FevBank.AlignDataLength(sample.DataLen);
+                return BankSize.FadpcmBytes(sample.Frames, sample.Channels);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                return BankSize.FadpcmBytes(track.SampleLength, 2);
+            }
+        }
+        return BankSize.EncodedBytes(duration, _baseBankMode, ProjectedEncodingQuality(track));
     }
 
     private static bool TryProjectedXmaBytes(string? path, out long bytes)
@@ -1470,12 +1461,11 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private RadioStationEditor? LoadBakEditor(StationInfo station)
     {
         var refFile = ViewLanguageFile();
-        var refXml = refFile is not null ? GameScanner.RadioInfoPathByFile(Settings.GamePath, refFile) : null;
-
-        if (refXml is not null && File.Exists(refXml + ".bak"))
+        var resources = _radioResources ?? GameScanner.ReadRadioResources(Settings.GamePath);
+        if (refFile is not null && resources.LanguagePath(refFile) is { } path && resources.OriginalPath(path) is { } original)
         {
-            try { return RadioInfo.Load(refXml + ".bak").StationByNumber(station.Number); }
-            catch (Exception ex) { Log.Line($"LoadBakEditor: .bak load failed ({Path.GetFileName(refXml)}): {ex.Message}"); }
+            try { return RadioInfo.Load(original).StationByNumber(station.Number); }
+            catch (Exception ex) { Log.Line($"Could not load original metadata {original}: {ex.Message}"); }
         }
 
         return _radio?.StationByNumber(station.Number);
@@ -1505,14 +1495,13 @@ public sealed partial class MainWindowViewModel : ObservableObject
         {
             var bankPath = LoadedBankPath;
 
-            if (string.IsNullOrEmpty(bankPath) || !File.Exists(bankPath + ".bak"))
+            if (bankPath is null || _radioResources?.OriginalPath(bankPath) is not { } bakPath)
             {
                 return RestoreResult.NoBackup;
             }
 
             try
             {
-                var bakPath = bankPath + ".bak";
                 using var backup = File.OpenRead(bakPath);
                 var sk = FevBank.ReadSkeleton(backup);
                 var hash = track.BankId ?? Lookup.SoundNameToId(track.SoundName);
@@ -1759,6 +1748,13 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
         var sourceRate = imported.SampleRate;
         var isFsb = audioPath.EndsWith(".fsb", StringComparison.OrdinalIgnoreCase);
+        var sourceLength = imported.SampleLength;
+        if (isFsb && (sourceRate == 0 || sourceLength == 0))
+        {
+            var sample = BankBuildService.ReadSingleFsb(audioPath).Sample;
+            if (sourceRate == 0) sourceRate = sample.SampleRate;
+            if (sourceLength == 0) sourceLength = RadioStationEditor.ScalePosition(sample.Frames, sample.SampleRate, sourceRate);
+        }
         var targetRate = isFsb ? sourceRate : 48000;
         long Scale(long frames) => sourceRate > 0 && sourceRate != targetRate
             ? (long)decimal.Round(frames * (decimal)targetRate / sourceRate)
@@ -1766,7 +1762,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
         try
         {
-            var sampleLength = Scale(imported.SampleLength);
+            var sampleLength = Scale(sourceLength);
             var markers = imported.Markers is { } positions
                 ? MarkerPresetService.AdaptMarkers(positions, usesMilliseconds, sourceRate, usesTrackBreakDown)
                     .ToDictionary(marker => marker.Key, marker => marker.Value < 0 ? -1 : Scale(marker.Value))
@@ -1975,15 +1971,6 @@ public sealed partial class MainWindowViewModel : ObservableObject
         {
             await StopLoudnessAnalysisAsync();
             ct.ThrowIfCancellationRequested();
-            var lockedFiles = FileGuard.Locked(new string?[] { bankPath, radioPath }
-                .Concat(otherFiles.Select(resources.LanguagePath)));
-            if (lockedFiles.Count > 0)
-            {
-                Status = Str.StatusFilesInUse;
-                PendingDialogTitle = Str.DlgFilesInUseTitle;
-                PendingErrorDialog = Str.DlgFilesInUseBody;
-                return;
-            }
             var (addedSamples, written, savedXml, dead) = await Task.Run(() => BuildGameFilesAsync(
                 gamePath, station, bankName, bankPath, radioPath, otherFiles, resources, items, settings, Progress, ct,
                 () => Dispatcher.UIThread.Invoke(() =>
@@ -2000,7 +1987,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 Status = Str.StatusBuildNoChanges;
                 return;
             }
-            if (written > 0) Log.Line($"wrote {written:N0} bytes -> {bankPath}");
+            if (written > 0) Log.Line($"wrote {written:N0} bytes -> {resources.WritePath(bankPath)}");
             Log.Line($"radio.write.ok bank={bankName} savedXml={savedXml} removed={dead}");
 
             if (dead > 0)
@@ -2018,8 +2005,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
                      + (dead > 0 ? string.Format(Str.StatusBuiltCleanedFmt, dead) : "");
 
             _radioForFile = null;
-            _radioResources = resources;
-            _restoreAvailabilityGeneration++;
+            _radioResources = await Task.Run(() => GameScanner.ReadRadioResources(gamePath));
             SetCanRestoreAll(true);
             try { await LoadAsync(); }
             catch (Exception ex) { Log.Line("reload after build failed: " + ex); }
@@ -2028,6 +2014,13 @@ public sealed partial class MainWindowViewModel : ObservableObject
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             Status = Str.StatusBuildCancelled;
+        }
+        catch (GameFilesInUseException ex)
+        {
+            Log.Line("BUILD ERROR: " + ex);
+            Status = Str.StatusFilesInUse;
+            PendingDialogTitle = Str.DlgFilesInUseTitle;
+            PendingErrorDialog = Str.DlgFilesInUseBody;
         }
         catch (BankTooLargeException ex)
         {
@@ -2072,10 +2065,11 @@ public sealed partial class MainWindowViewModel : ObservableObject
         CancellationToken ct, Action? beginCommit)
     {
         ct.ThrowIfCancellationRequested();
-        using var transaction = new GameFileTransaction(gamePath);
+        using var transaction = new GameFileTransaction(GameScanner.MediaRoot(gamePath, true));
         transaction.EnsureGameClosed();
 
         using var bank = File.OpenRead(bankPath);
+        var sourceStamp = BankFileStamp.Read(bank);
         var snapshot = _loadedBankSnapshot;
         if (snapshot is not null && snapshot.Stamp != BankFileStamp.Read(bank))
             throw new IOException(Str.StatusBuildBankChanged);
@@ -2100,11 +2094,16 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
         var originalReference = new XDocument(refRadio.Document);
         var newTracks = items.Where(item => item.IsNewCustom && !originalIds.Contains(BuildItemId(item))).ToArray();
+        void CheckAvailableIds(HashSet<ulong> ids)
+        {
+            if (newTracks.FirstOrDefault(item => ids.Contains(BuildItemId(item))) is { } conflict)
+                throw new IOException($"Track ID is already in use: {conflict.SoundName}. Reload the station and add the track again.");
+        }
         if (newTracks.Length > 0)
         {
-            var occupied = CollectOccupiedTrackIds(resources, ReadRadio);
-            if (newTracks.FirstOrDefault(item => occupied.Contains(BuildItemId(item))) is { } conflict)
-                throw new IOException($"Track ID is already in use: {conflict.SoundName}. Reload the station and add the track again.");
+            var occupied = resources.Languages.SelectMany(language => ReadRadio(resources.LanguagePath(language)!).CustomSoundNames())
+                .Select(Lookup.SoundNameToId).ToHashSet();
+            CheckAvailableIds(occupied);
         }
         var bankChanges = items.Count != originalIds.Count
             || items.Any(item => item.IsNewCustom || item.IsReplacement || item.RestoreFromBak)
@@ -2114,9 +2113,12 @@ public sealed partial class MainWindowViewModel : ObservableObject
         long written = 0;
         if (bankChanges)
         {
-            var stagedBank = transaction.Stage(bankPath);
+            var originalPath = resources.OriginalPath(bankPath);
+            if (originalPath is null && items.Any(item => item.RestoreFromBak))
+                throw new FileNotFoundException("Original audio bank not found.", bankPath);
+            var stagedBank = transaction.Stage(resources.WritePath(bankPath));
             addedSamples = await BankBuildService.BuildToStageAsync(bankPath, stagedBank, items, settings, Log.Line, progress,
-                    Log.IsVerbose, useBackupSources: false, ct)
+                    Log.IsVerbose, useBackupSources: false, ct, originalPath)
                 .ConfigureAwait(false);
             outputIds = FevBank.ReadCompleteStblIdsFromFile(stagedBank)
                 ?? throw new InvalidDataException($"Could not verify the rebuilt bank: {bankName}");
@@ -2133,7 +2135,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         RestoreMissingCustomMetadata(items, refStation, station.Number, refPath, bankPath, resources, ReadRadio);
 
         var restored = items.Where(item => item.RestoreFromBak).Select(item => item.SoundName).ToHashSet(StringComparer.Ordinal);
-        var refBackup = ReadTempoBackup(refPath, restored);
+        var refBackup = ReadTempoBackup(resources, refPath, restored);
         var (changedMeta, changedMarkers) = ApplyRadioInfo(refRadio, station, bankName, addedSamples, items);
         RestoreTempo(refStation, refBackup, restored);
         var dead = ReconcileStation(refStation, resources, idsByBank, refStation.TrackBankNames().Any() ? null : removed);
@@ -2150,12 +2152,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
             }
         }
 
-        var savedXml = 0;
-        if (!XNode.DeepEquals(originalReference, refRadio.Document))
-        {
-            transaction.StageRadio(refRadio, refPath);
-            savedXml++;
-        }
+        List<(RadioInfo Radio, string Path, XDocument Original)> documents = [(refRadio, refPath, originalReference)];
+        List<RadioStationEditor> selectedStations = [refStation];
 
         var requested = otherFiles.Select(file => resources.LanguagePath(file)
             ?? throw new FileNotFoundException($"RadioInfo not found: {file}")).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -2168,10 +2166,11 @@ public sealed partial class MainWindowViewModel : ObservableObject
             ct.ThrowIfCancellationRequested();
             var radio = ReadRadio(path);
             var original = new XDocument(radio.Document);
-            var backup = ReadTempoBackup(path, restored);
+            var backup = ReadTempoBackup(resources, path, restored);
             var editor = requested.Contains(path) ? radio.StationByNumber(station.Number) : null;
             if (editor is not null)
             {
+                selectedStations.Add(editor);
                 ApplyLocalizedRadio(editor, refStation, bankName, items.Count > 0, currentIds, addedSamples,
                     changedMeta, changedMarkers, markerRates, enabled, restored);
                 RestoreTempo(editor, backup, restored);
@@ -2186,17 +2185,39 @@ public sealed partial class MainWindowViewModel : ObservableObject
                     if (removed.Count > 0) dead += ReconcileStation(consumer, resources, idsByBank, removed);
                 }
             }
+            documents.Add((radio, path, original));
+        }
+
+        if (settings.ShuffleStationPlaylists)
+            RadioStationEditor.ShuffleMusicPlaylists(selectedStations, Random.Shared);
+
+        var savedXml = 0;
+        foreach (var (radio, path, original) in documents)
+        {
+            ct.ThrowIfCancellationRequested();
             if (XNode.DeepEquals(original, radio.Document)) continue;
-            transaction.StageRadio(radio, path);
+            transaction.StageRadio(radio, path, resources.WritePath(path), station.Number);
             savedXml++;
         }
 
         ct.ThrowIfCancellationRequested();
-        if (bankChanges) transaction.StageOriginal(bankPath, !FevBank.LooksModified(bankPath), ct);
         bank.Dispose();
-        beginCommit?.Invoke();
-        ct.ThrowIfCancellationRequested();
-        transaction.Commit();
+        transaction.CommitAfter(() =>
+        {
+            beginCommit?.Invoke();
+            ct.ThrowIfCancellationRequested();
+            if (newTracks.Length > 0)
+            {
+                foreach (var name in resources.Banks.Where(name => !name.Equals(bankName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    var input = transaction.HoldBankForReading(resources.BankPath(name)!);
+                    CheckAvailableIds(FevBank.ReadCompleteStblIds(input));
+                }
+            }
+            resources.VerifySelection(gamePath);
+            using var check = File.OpenRead(bankPath);
+            if (sourceStamp != BankFileStamp.Read(check)) throw new IOException(Str.StatusBuildBankChanged);
+        });
         return (addedSamples, written, savedXml, dead);
     }
 
@@ -2228,8 +2249,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
         }
     }
 
-    private static RadioInfo? ReadTempoBackup(string path, IReadOnlySet<string> restoredNames) =>
-        restoredNames.Count > 0 && File.Exists(path + ".bak") ? RadioInfo.Load(path + ".bak") : null;
+    private static RadioInfo? ReadTempoBackup(GameScanner.RadioResources resources, string path, IReadOnlySet<string> restoredNames) =>
+        restoredNames.Count > 0 && resources.OriginalPath(path) is { } original ? RadioInfo.Load(original) : null;
 
     private static void RestoreTempo(RadioStationEditor editor, RadioInfo? backup, IReadOnlySet<string> restoredNames)
     {
@@ -2259,7 +2280,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
         foreach (var sample in addedSamples.Where(sample => !copied.Contains(sample.SoundName)))
         {
-            if (!editor.ApplyReplacement(sample.SoundName, sample.Frames, sample.SampleRate, sample.PreserveMarkers)) continue;
+            if (!editor.ApplyReplacement(sample.SoundName, sample.Frames, sample.SampleRate, sample.PreserveMarkers, sample.PreviousSampleRate)) continue;
             if (!sample.IsReplacement) editor.ClearReplacement(sample.SoundName);
             if (sample.ReplaceMetadata != false)
                 editor.SetSampleMeta(sample.SoundName, sample.DisplayName, sample.Artist,
@@ -2278,7 +2299,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     {
         foreach (var sample in addedSamples)
         {
-            if (editor.ApplyReplacement(sample.SoundName, sample.Frames, sample.SampleRate, sample.PreserveMarkers)
+            if (editor.ApplyReplacement(sample.SoundName, sample.Frames, sample.SampleRate, sample.PreserveMarkers, sample.PreviousSampleRate)
                 && (!sample.IsReplacement || restoredNames.Contains(sample.SoundName)))
                 editor.ClearReplacement(sample.SoundName);
         }
@@ -2339,17 +2360,17 @@ public sealed partial class MainWindowViewModel : ObservableObject
             Log.Line($"radio.track.metadata sound={a.SoundName} frames={a.Frames} rate={a.SampleRate} replacement={a.IsReplacement} enabled={a.Enabled}");
             if (a.IsReplacement)
             {
-                editor.ApplyReplacement(a.SoundName, a.Frames, a.SampleRate, a.PreserveMarkers);
+                editor.ApplyReplacement(a.SoundName, a.Frames, a.SampleRate, a.PreserveMarkers, a.PreviousSampleRate);
                 if (a.ReplaceMetadata != false)
                     editor.SetSampleMeta(a.SoundName, a.DisplayName, a.Artist, clearMissingArtist: true);
             }
-            else if (a.ReplaceMetadata == false && editor.ApplyReplacement(a.SoundName, a.Frames, a.SampleRate, a.PreserveMarkers))
+            else if (a.ReplaceMetadata == false && editor.ApplyReplacement(a.SoundName, a.Frames, a.SampleRate, a.PreserveMarkers, a.PreviousSampleRate))
             {
                 editor.ClearReplacement(a.SoundName);
             }
             else
             {
-                editor.AddCustom(a.SoundName, a.Frames, a.SampleRate, a.DisplayName, a.Artist, a.PreserveMarkers);
+                editor.AddCustom(a.SoundName, a.Frames, a.SampleRate, a.DisplayName, a.Artist, a.PreserveMarkers, a.PreviousSampleRate);
                 if (a.ReplaceMetadata == true && a.Artist is null)
                     editor.SetSampleMeta(a.SoundName, null, null, clearMissingArtist: true);
             }

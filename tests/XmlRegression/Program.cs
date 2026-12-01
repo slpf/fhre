@@ -12,8 +12,11 @@ try
         Run($"metadata roundtrip horizon2={horizon2}", () => TestMetadata(root, horizon2));
         Run($"localization and backup horizon2={horizon2}", () => TestCopies(root, horizon2));
         Run($"raw active ampersand horizon2={horizon2}", () => TestRawActive(root, horizon2));
+        Run($"station playlist shuffle horizon2={horizon2}", () => TestShuffle(horizon2));
     }
     Run("raw disabled FH2 entry", () => TestRawDisabled(root));
+    Run("FH2 duplicate metadata after shuffle", TestDuplicateShuffle);
+    Run("saving a shuffle preserves neighboring FH2 stations", () => TestShuffleSave(root));
     Run("valid comment preservation", () => TestLiteralXml(root, false, false));
     Run("valid CDATA preservation", () => TestLiteralXml(root, false, true));
     Run("comment preservation while repairing active metadata", () => TestLiteralXml(root, true, false));
@@ -58,6 +61,96 @@ static string Fixture(string root, string name, bool horizon2)
     var path = Path.Combine(root, name + (horizon2 ? "-fh2.xml" : "-modern.xml"));
     File.WriteAllText(path, horizon2 ? Horizon2Xml() : ModernXml());
     return path;
+}
+
+static void TestShuffle(bool horizon2)
+{
+    var xml = horizon2 ? Horizon2Xml() : ModernXml();
+    var name = horizon2 ? "SoundName" : "Name";
+    var tag = horizon2 ? "Playlist" : "PlayList";
+    var stations = new[] { XDocument.Parse(xml), XDocument.Parse(xml) }
+        .Select(doc => doc.Descendants("RadioStation").Single()).ToArray();
+    foreach (var station in stations)
+    {
+        foreach (var playlist in station.Elements(tag))
+        {
+            var names = station == stations[0] ? "AABCD" : "DCAAE";
+            playlist.ReplaceNodes(names.Select(n => new XElement("Entry", new XAttribute(name, n),
+                new XAttribute("DisplayName", station == stations[0] ? "English" : "French"))));
+            playlist.Elements().First().AddAfterSelf(new XComment("disabled"), new XElement("Other"));
+        }
+    }
+
+    var metadata = stations.Select(st => st.Element("SampleList")?.ToString()).ToArray();
+    var random = new Random(357);
+    RadioStationEditor.ShuffleMusicPlaylists(stations.Select(st => new RadioStationEditor(st)), random);
+
+    var expectedRandom = new Random(357);
+    for (var i = 0; i < 2; i++)
+    {
+        var expected = "AABCDE".ToCharArray();
+        expectedRandom.Shuffle(expected);
+        for (var lang = 0; lang < stations.Length; lang++)
+        {
+            var playlist = stations[lang].Elements(tag).ElementAt(i);
+            var entries = playlist.Elements("Entry").ToArray();
+            Check(entries.Select(entry => (string?)entry.Attribute(name))
+                .SequenceEqual(expected.Where(n => n != (lang == 0 ? 'E' : 'B')).Select(n => n.ToString())),
+                "The shuffled order lost a duplicate or diverged between languages.");
+            Check(entries.All(entry => (string?)entry.Attribute("DisplayName") == (lang == 0 ? "English" : "French"))
+                && playlist.Nodes().ElementAt(1) is XComment && playlist.Nodes().ElementAt(2) is XElement { Name.LocalName: "Other" },
+                "Shuffle moved unrelated nodes or overwrote localized metadata.");
+            Check(stations[lang].Element("SampleList")?.ToString() == metadata[lang], "Shuffle reordered the track metadata.");
+        }
+    }
+}
+
+static void TestDuplicateShuffle()
+{
+    var station = XElement.Parse("""
+        <RadioStation><Playlist Type="FreeroamTracks">
+          <Entry SoundName="A" DisplayName="First" TrackStart="100"/>
+          <Entry SoundName="B"/>
+          <!-- <Entry SoundName="A" DisplayName="Disabled" TrackStart="500"/> -->
+          <Entry SoundName="A" DisplayName="Second" TrackStart="900"/>
+        </Playlist></RadioStation>
+        """);
+    var editor = new RadioStationEditor(station);
+    var disabled = station.DescendantNodes().OfType<XComment>().Single();
+    for (var seed = 0; seed < 32; seed++)
+    {
+        RadioStationEditor.ShuffleMusicPlaylists([editor], new Random(seed));
+        var track = editor.ReadTracks().Single(t => t.SoundName == "A");
+        Check(track.DisplayName == "First" && track.Markers!["TrackStart"] == 100,
+            "Shuffling changed the metadata used by the editor.");
+        Check(station.Descendants("Entry").Where(e => (string?)e.Attribute("SoundName") == "A")
+            .Select(e => (string?)e.Attribute("DisplayName")).SequenceEqual(["First", "Second"])
+            && disabled.NodesBeforeSelf().Count() == 2, "Duplicate entries or a disabled slot changed order.");
+    }
+}
+
+static void TestShuffleSave(string root)
+{
+    var path = Fixture(root, "shuffle-save", true);
+    var original = XDocument.Load(path);
+    var other = new XElement(original.Descendants("RadioStation").Single());
+    const string disabled = "  <Entry SoundName='Silent' DisplayName='R&amp;B'/>  ";
+    original.Descendants("Playlist").First().Add(new XComment(disabled));
+    other.SetAttributeValue("Number", 2);
+    foreach (var entry in other.Descendants("Entry").ToArray())
+        entry.ReplaceWith(new XComment("  <Entry SoundName='Quiet' DisplayName='A&B'/>  "));
+    original.Descendants("RadioStation").Single().AddAfterSelf(other);
+    original.Save(path);
+    var radio = RadioInfo.Load(path);
+    var editor = radio.StationByNumber(1)!;
+    editor.AddCustom(Naming.MakeSoundName(7), 480000, 48000, "New", null);
+    RadioStationEditor.ShuffleMusicPlaylists([editor], new Random(0));
+    radio.Save(path, 1);
+    var saved = XDocument.Load(path);
+    Check(saved.Descendants("RadioStation").First().DescendantNodes().OfType<XComment>().Single().Value == disabled,
+        "Saving a shuffle reformatted a valid disabled entry.");
+    Check(XNode.DeepEquals(other, saved.Descendants("RadioStation").Last()),
+        "Saving a playlist shuffle changed a disabled entry in a different station.");
 }
 
 static void TestMetadata(string root, bool horizon2)

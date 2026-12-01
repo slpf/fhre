@@ -681,14 +681,20 @@ static async Task TestCopiedWorkflowAsync(string originalGame, string temp, stri
         [game, station, bankName, bank, Path.Combine(audio, referenceFile), languages.Where(file => file != referenceFile).ToList(),
             resources, items, settings, (Action<string>)Console.WriteLine, CancellationToken.None, null])!;
     var build = await buildTask;
-    Check(FevBank.ReadSkeleton(bank).Mode == expectedMainMode && FevBank.ReadSkeleton(bank + ".bak").Mode == 10, "FH2 workflow did not preserve the native XMA bank backup.");
+    var baseAudio = audio;
+    var baseBank = bank;
+    bank = GameScanner.BankPath(game, bankName)!;
+    audio = Path.GetDirectoryName(GameScanner.RadioInfoPathByFile(game, referenceFile)!)!;
+    resources = typeof(GameScanner).GetMethod("ReadRadioResources", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [game]);
+    Check(FevBank.ReadSkeleton(bank).Mode == expectedMainMode && FevBank.ReadSkeleton(baseBank).Mode == 10
+        && !File.Exists(baseBank + ".bak"), "FH2 workflow changed the native XMA bank.");
     Check(build.SavedXml == languages.Count, "FH2 workflow did not write all language files.");
     foreach (var file in languages)
     {
         var path = Path.Combine(audio, file);
-        Check(File.Exists(path + ".bak"), "FH2 workflow omitted an original XML backup.");
+        Check(!File.Exists(path + ".bak"), "FH2 workflow created an automatic XML backup.");
         var current = RadioInfo.Load(path);
-        var original = RadioInfo.Load(path + ".bak");
+        var original = RadioInfo.Load(Path.Combine(baseAudio, file));
         Check(current.StationByNumber(station.Number)!.ReadTracks().Count == 3, "FH2 localized workflow lost tracks.");
         foreach (var other in current.Document.Descendants("RadioStation").Where(s => (int?) s.Attribute("Number") != station.Number))
         {
@@ -778,7 +784,9 @@ static async Task TestCopiedWorkflowAsync(string originalGame, string temp, stri
     Check(exportedTrack.Markers!["TrackBreakDown"] == originalTrack.Markers!["TrackBreakDown"] && exportedTrack.SampleRate == 48000, "FH2 pack roundtrip changed marker units.");
 
     var automatic = BackupService.RestoreStation(game, station);
-    Check(automatic.Banks == 1 && automatic.Langs == languages.Count && File.ReadAllBytes(bank).SequenceEqual(File.ReadAllBytes(bank + ".bak")), "FH2 automatic restore did not restore the original bank and all XML files.");
+    bank = GameScanner.BankPath(game, bankName)!;
+    audio = baseAudio;
+    Check(automatic.Banks == 1 && automatic.Langs == languages.Count && File.ReadAllBytes(bank).SequenceEqual(File.ReadAllBytes(originalBank)), "FH2 automatic restore did not restore the original bank and all XML files.");
     var restoredIds = FevBank.ReadStblIdsFromFile(bank);
     foreach (var file in languages)
     {

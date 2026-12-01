@@ -40,6 +40,7 @@ public static partial class GameScanner
         internal int Version { get; init; }
         internal IReadOnlyList<string> RadioBanks { get; init; } = [];
         internal IReadOnlyList<string> RadioLanguages { get; init; } = [];
+        internal bool CanRestore { get; init; }
         internal RadioResources? Resources { get; init; }
         internal (string File, RadioInfo Radio)? ReferenceRadio { get; init; }
     }
@@ -56,29 +57,169 @@ public static partial class GameScanner
     {
         private readonly Dictionary<string, string> _paths;
 
-        public RadioResources(string gamePath, IEnumerable<string> paths)
+        private static IEnumerable<string> RankedPaths(string root, IEnumerable<string> paths)
         {
-            var hasAudioTree = Directory.Exists(Path.Combine(gamePath, AudioRoot))
-                || Directory.Exists(Path.Combine(gamePath, EncodedAudioRoot));
-            _paths = paths
-                .Select(path => (Path: path, Logical: LogicalFileName(path), Relative: Path.GetRelativePath(gamePath, path)))
+            return paths
+                .Select(path => (Path: path, Logical: LogicalFileName(path), Relative: Path.GetRelativePath(root, path)))
                 .Where(file => IsRadioResource(file.Logical))
                 .Select(file => (file.Path, file.Logical, file.Relative, Rank: ResourceDirectoryRank(file.Relative)))
-                .Where(file => !hasAudioTree || file.Rank < 2)
                 .OrderBy(file => file.Rank)
                 .ThenByDescending(file => file.Logical.EndsWith(".assets.bank", StringComparison.OrdinalIgnoreCase))
                 .ThenBy(file => !IsRadioResource(Path.GetFileName(file.Path)))
                 .ThenBy(file => file.Relative.Count(c => c == Path.DirectorySeparatorChar))
                 .ThenBy(file => file.Relative, StringComparer.OrdinalIgnoreCase)
-                .GroupBy(file => BankNameFromFile(file.Logical) ?? file.Logical, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(group => group.Key, group => group.First().Path, StringComparer.OrdinalIgnoreCase);
+                .Select(file => file.Path);
+        }
+
+        private readonly Dictionary<string, string> _base;
+        private readonly Dictionary<string, string> _overlay;
+        private readonly ILookup<string, string> _overrideFiles;
+        private readonly string _baseRoot;
+        private readonly string _overlayRoot;
+        public IReadOnlyList<string> Backups { get; }
+        public IEnumerable<string> Overrides => _overrideFiles.SelectMany(group => group);
+        public IEnumerable<string> OverridesFor(string key) => _overrideFiles[key];
+
+        public RadioResources(string baseRoot, string overlayRoot, IEnumerable<string> originals, IEnumerable<string> overrides)
+        {
+            _baseRoot = baseRoot;
+            _overlayRoot = overlayRoot;
+            var files = originals.ToList();
+            var baseFiles = RankedPaths(baseRoot, files.Where(path => !IsBackup(path))).ToList();
+            var candidates = files.Where(IsBackup).Select(path => path[..^4]);
+            var byName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var folders = baseFiles.ToLookup(path => IsLanguageFile(Key(path)),
+                path => Path.GetDirectoryName(Path.GetRelativePath(baseRoot, path)) ?? "");
+
+            bool MatchesLayout(string root, string path)
+            {
+                var relative = Path.GetRelativePath(root, path);
+                if (byName.TryGetValue(LogicalFileName(path), out var original))
+                    return string.Equals(original, relative, StringComparison.OrdinalIgnoreCase);
+                var locations = folders[IsLanguageFile(Key(path))];
+                return !locations.Any() || locations.Contains(Path.GetDirectoryName(relative) ?? "", StringComparer.OrdinalIgnoreCase);
+            }
+
+            foreach (var path in baseFiles)
+                byName.TryAdd(LogicalFileName(path), Path.GetRelativePath(baseRoot, path));
+            var backups = new List<string>();
+            foreach (var path in RankedPaths(baseRoot, candidates))
+            {
+                if (!MatchesLayout(baseRoot, path)) continue;
+                byName.TryAdd(LogicalFileName(path), Path.GetRelativePath(baseRoot, path));
+                backups.Add(path + ".bak");
+            }
+            Backups = backups;
+            _base = baseFiles.GroupBy(Key, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+            _overrideFiles = RankedPaths(overlayRoot, overrides)
+                .Where(path => MatchesLayout(overlayRoot, path))
+                .ToLookup(Key, StringComparer.OrdinalIgnoreCase);
+            _overlay = new(StringComparer.OrdinalIgnoreCase);
+            foreach (var group in _overrideFiles)
+            {
+                var path = group.First();
+                if (_base.TryGetValue(group.Key, out var original)
+                    && LogicalFileName(original).EndsWith(".assets.bank", StringComparison.OrdinalIgnoreCase)
+                    && !LogicalFileName(path).EndsWith(".assets.bank", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                _overlay.Add(group.Key, path);
+            }
+            _paths = new(_base, StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in _overlay) _paths[pair.Key] = pair.Value;
             Languages = _paths.Keys.Where(IsLanguageFile).Order(StringComparer.Ordinal).ToArray();
             Banks = _paths.Keys.Where(name => !IsLanguageFile(name)).Order(StringComparer.Ordinal).ToArray();
+        }
+
+        internal static string Key(string path)
+        {
+            var name = LogicalFileName(path);
+            return BankNameFromFile(name) ?? name;
+        }
+
+        public string? BasePath(string key) => _base.GetValueOrDefault(key);
+
+        public string WritePath(string source)
+        {
+            var key = Key(source);
+            if (_overlay.TryGetValue(key, out var path)) return path;
+            return Path.Combine(_overlayRoot, Path.GetRelativePath(_baseRoot, _base[key]));
+        }
+
+        public string? OverlayOnlyPath(string source)
+        {
+            if (!_overlay.TryGetValue(Key(source), out var path) || !string.Equals(path, source, StringComparison.OrdinalIgnoreCase))
+                return null;
+            var relative = Path.GetRelativePath(_overlayRoot, path);
+            return File.Exists(Path.Combine(_baseRoot, relative)) ? null : relative;
+        }
+
+        public string OverlayTarget(string relative, string logical)
+        {
+            var folder = Path.GetDirectoryName(relative);
+            if (Path.IsPathRooted(relative) || (!string.IsNullOrEmpty(folder) && !RadioFolders.Contains(folder))
+                || !IsRadioResource(logical) || !string.Equals(LogicalFileName(relative), logical, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Invalid archived radio path: {relative}");
+            var language = IsLanguageFile(logical);
+            var peers = _paths.Values.Where(path => IsLanguageFile(LogicalFileName(path)) == language)
+                .OrderByDescending(path => string.Equals(Key(path), Key(logical), StringComparison.OrdinalIgnoreCase))
+                .Select(WritePath).ToList();
+            var target = Path.Combine(_overlayRoot, relative);
+            if (peers.Count == 0 || peers.Any(peer => string.Equals(Path.GetDirectoryName(peer), Path.GetDirectoryName(target),
+                    StringComparison.OrdinalIgnoreCase) && IsRadioResource(Path.GetFileName(peer)) == IsRadioResource(Path.GetFileName(target))))
+                return target;
+            var reference = peers[0];
+            var name = IsRadioResource(Path.GetFileName(reference)) ? logical : Fh3FileNameCodec.Encode(logical);
+            return Path.Combine(Path.GetDirectoryName(reference)!, name);
+        }
+
+        public string? OriginalPath(string source)
+        {
+            var key = Key(source);
+            var original = BasePath(key);
+            var path = _overlay.ContainsKey(key)
+                ? Path.Combine(_baseRoot, Path.GetRelativePath(_overlayRoot, _overlay[key])) : original;
+            if (path is not null && File.Exists(path + ".bak"))
+            {
+                GameFileTransaction.EnsureUnlinkedPath(path + ".bak");
+                return path + ".bak";
+            }
+            return original;
+        }
+
+        public void VerifySelection(string gamePath)
+        {
+            var current = ReadRadioResources(gamePath);
+            if (_paths.Count != current._paths.Count || _paths.Any(pair =>
+                    !string.Equals(current._paths.GetValueOrDefault(pair.Key), pair.Value, StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("Radio files changed on disk. Reload the game folder before building.");
         }
 
         public string? LanguagePath(string name) => IsLanguageFile(name) ? _paths.GetValueOrDefault(name) : null;
 
         public string? BankPath(string name) => _paths.GetValueOrDefault(name);
+
+        public HashSet<ulong>? ReadStationIds(RadioStationEditor station, Dictionary<string, HashSet<ulong>?> idsByBank,
+            Action<string>? log)
+        {
+            var union = new HashSet<ulong>();
+            foreach (var bank in station.TrackBankNames())
+            {
+                if (!idsByBank.TryGetValue(bank, out var ids))
+                {
+                    var path = BankPath(bank);
+                    ids = path is null ? null : FevBank.ReadCompleteStblIdsFromFile(path);
+                    idsByBank.Add(bank, ids);
+                }
+                if (ids is null)
+                {
+                    log?.Invoke($"reconcile: could not verify track IDs for {bank}");
+                    return null;
+                }
+                union.UnionWith(ids);
+            }
+            return union;
+        }
 
         public IReadOnlyList<string> Languages { get; }
 
@@ -95,16 +236,62 @@ public static partial class GameScanner
         return Path.GetDirectoryName(relativePath) is "" ? 1 : 2;
     }
 
-    private static readonly string AudioRoot = Path.Combine("media", "audio") + Path.DirectorySeparatorChar;
-    private static readonly string EncodedAudioRoot = Path.Combine(Fh3FileNameCodec.Encode("media"),
-        Fh3FileNameCodec.Encode("audio")) + Path.DirectorySeparatorChar;
+    private static readonly string AudioRoot = "audio" + Path.DirectorySeparatorChar;
+    private static readonly string EncodedMedia = Fh3FileNameCodec.Encode("media");
+    private static readonly string EncodedAudio = Fh3FileNameCodec.Encode("audio");
+    private static readonly string EncodedAudioRoot = EncodedAudio + Path.DirectorySeparatorChar;
 
-    internal static RadioResources ReadRadioResources(string gamePath) =>
-        CollectResources(gamePath, [.. LanguagePatterns, .. BankPatterns]);
+    private static bool IsMediaFolder(string path)
+    {
+        var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
+        return name.Equals("media", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("mediapc", StringComparison.OrdinalIgnoreCase)
+            || name.Equals(EncodedMedia, StringComparison.OrdinalIgnoreCase);
+    }
 
-    private static RadioResources CollectResources(string gamePath, IReadOnlyList<string> patterns,
-        ScanStats? stats = null, CancellationToken token = default) =>
-        new(gamePath, SafeEnumerate(gamePath, patterns, stats: stats, token: token));
+    private static bool IsResourceFolder(string path) => IsMediaFolder(path)
+        && (IsLinked(new DirectoryInfo(path), null) || FindExe(path) is null);
+
+    internal static string InstallationRoot(string resourceRoot) => IsResourceFolder(resourceRoot)
+        ? Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(resourceRoot)) ?? resourceRoot : resourceRoot;
+
+    internal static string MediaRoot(string gamePath, bool useMediaPC)
+    {
+        if (string.IsNullOrWhiteSpace(gamePath)) return gamePath;
+        if (useMediaPC) return Path.Combine(gamePath, "mediapc");
+        var media = Path.Combine(gamePath, "media");
+        if (ResourceRootExists(media)) return media;
+        var encoded = Path.Combine(gamePath, EncodedMedia);
+        if (ResourceRootExists(encoded)) return encoded;
+        return Path.TrimEndingDirectorySeparator(gamePath);
+    }
+
+    private static bool ResourceRootExists(string path)
+    {
+        try { _ = File.GetAttributes(path); return true; }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+    }
+
+    private static bool IsBackup(string path) => path.EndsWith(".bak", StringComparison.OrdinalIgnoreCase);
+
+    internal static RadioResources ReadRadioResources(string gamePath) => CollectResources(gamePath);
+
+    internal static RadioResources ReadForRestore(string gamePath)
+    {
+        var stats = new ScanStats();
+        var resources = CollectResources(gamePath, stats);
+        if (BuildDetail(stats) is { } detail) throw new IOException($"Could not scan the radio folders: {detail}");
+        return resources;
+    }
+
+    private static RadioResources CollectResources(string gamePath, ScanStats? stats = null, CancellationToken token = default)
+    {
+        var root = MediaRoot(gamePath, false);
+        var overlay = MediaRoot(gamePath, true);
+        return new(root, overlay, SafeEnumerate(root, [.. LanguagePatterns, .. BankPatterns, "*.bak"], stats: stats, token: token, radioLayout: true),
+            SafeEnumerate(overlay, [.. LanguagePatterns, .. BankPatterns], stats: stats, token: token, radioLayout: true));
+    }
 
     private const int MaxScanDetailSamples = 3;
 
@@ -115,8 +302,8 @@ public static partial class GameScanner
     internal static GameScanResult Scan(string gamePath, CancellationToken token) =>
         Scan(gamePath, ValidateResource, token);
 
-    internal static GameScanResult ScanForEditor(string gamePath, string? preferredLanguage) =>
-        Scan(gamePath, ValidateResource, CancellationToken.None, keepReferenceRadio: true, preferredLanguage: preferredLanguage);
+    internal static GameScanResult ScanForEditor(string gamePath, string? language, CancellationToken token = default) =>
+        Scan(gamePath, ValidateResource, token, keepReferenceRadio: true, preferredLanguage: language);
 
     internal static GameScanResult Scan(string gamePath, Action<string> readResource)
     {
@@ -149,7 +336,7 @@ public static partial class GameScanner
         }
 
         var stats = new ScanStats();
-        var resources = CollectResources(gamePath, [.. LanguagePatterns, .. BankPatterns], stats, token);
+        var resources = CollectResources(gamePath, stats, token);
         var langs = resources.Languages;
         var banks = resources.Banks;
         var bankStations = new HashSet<int>();
@@ -163,7 +350,10 @@ public static partial class GameScanner
         };
 
         GameScanResult Result(bool valid, GameScanIssue issue, string? detail) =>
-            new(valid, issue, detail, exe, langs.Count, banks.Count) { GameName = gameName, Version = version };
+            new(valid, issue, detail, exe, langs.Count, banks.Count) {
+                GameName = gameName, Version = version,
+                CanRestore = resources.Overrides.Any() || resources.Backups.Count > 0
+            };
 
         if (langs.Count == 0 || banks.Count == 0)
         {
@@ -392,7 +582,7 @@ public static partial class GameScanner
         }
     }
 
-    public static List<string> LanguageFiles(string gamePath) => CollectResources(gamePath, LanguagePatterns).Languages.ToList();
+    public static List<string> LanguageFiles(string gamePath) => ReadRadioResources(gamePath).Languages.ToList();
 
     private static bool IsLanguageFile(string name)
     {
@@ -410,10 +600,10 @@ public static partial class GameScanner
     {
         var logical = LogicalFileName(fileName);
         if (!IsLanguageFile(logical)) return null;
-        return CollectResources(gamePath, [logical, Fh3FileNameCodec.Encode(logical)]).LanguagePath(logical);
+        return ReadRadioResources(gamePath).LanguagePath(logical);
     }
 
-    public static List<string> RadioBankNames(string gamePath) => CollectResources(gamePath, BankPatterns).Banks.ToList();
+    public static List<string> RadioBankNames(string gamePath) => ReadRadioResources(gamePath).Banks.ToList();
 
     public static string? BankPath(string gamePath, string bankName)
     {
@@ -422,10 +612,7 @@ public static partial class GameScanner
         string? path = null;
         if (canonical is not null)
         {
-            var assets = canonical + ".assets.bank";
-            var bank = canonical + ".bank";
-            path = CollectResources(gamePath, [assets, bank, Fh3FileNameCodec.Encode(assets), Fh3FileNameCodec.Encode(bank)])
-                .BankPath(canonical);
+            path = ReadRadioResources(gamePath).BankPath(canonical);
         }
         if (path is null || Log.IsVerbose)
         {
@@ -434,10 +621,7 @@ public static partial class GameScanner
         return path;
     }
 
-    public static List<string> BackupFiles(string gamePath) => SafeEnumerate(gamePath, "*.bak")
-        .Where(IsRadioFile)
-        .Distinct(StringComparer.OrdinalIgnoreCase)
-        .ToList();
+    public static List<string> BackupFiles(string gamePath) => ReadRadioResources(gamePath).Backups.ToList();
 
     internal static bool IsRadioFile(string path) => IsRadioResource(LogicalFileName(
         path.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) ? path[..^4] : path));
@@ -504,10 +688,25 @@ public static partial class GameScanner
         "HZ2_MX_Radio_*_Tracks.bank"
     ];
 
+    private static readonly HashSet<string> RadioFolders = BuildRadioFolders();
+
+    private static HashSet<string> BuildRadioFolders()
+    {
+        var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in new[] { "audio", "audio/fmodbanks", "audio/fmodopus", "audio/fmodopus/x64",
+                     "audio/fmodopus/xboxone", "audio/fmodanthem", "audio/fmodanthem/durango" })
+        {
+            var parts = path.Split('/');
+            folders.Add(Path.Combine(parts));
+            folders.Add(Path.Combine(parts.Select(Fh3FileNameCodec.Encode).ToArray()));
+        }
+        return folders;
+    }
+
     private static readonly HashSet<string> SkipDirs = new(StringComparer.OrdinalIgnoreCase)
     {
         "System Volume Information", "$RECYCLE.BIN", "$SysReset", "$WinREAgent",
-        "$Windows.~BT", "$Windows.~WS", "Config.Msi", "Recovery", "WinSxS",
+        "$Windows.~BT", "$Windows.~WS", "Config.Msi", "Recovery", "WinSxS", "mediapc",
     };
 
     private static IEnumerable<string> SafeEnumerate(string root, string pattern,
@@ -515,9 +714,9 @@ public static partial class GameScanner
         SafeEnumerate(root, new[] { pattern }, maxDepth, stats, token);
 
     private static IEnumerable<string> SafeEnumerate(string root, IReadOnlyList<string> patterns,
-        int maxDepth = 8, ScanStats? stats = null, CancellationToken token = default)
+        int maxDepth = 8, ScanStats? stats = null, CancellationToken token = default, bool radioLayout = false)
     {
-        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+        if (string.IsNullOrWhiteSpace(root))
         {
             yield break;
         }
@@ -533,11 +732,13 @@ public static partial class GameScanner
             string[] files;
             try
             {
+                if (IsLinked(new DirectoryInfo(dir), stats)) continue;
                 files = Directory.GetFiles(dir, patterns.Count == 1 ? patterns[0] : "*", FileEnumeration);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                RecordIssue(stats, dir, ex);
+                if (!(depth == 0 && ex is DirectoryNotFoundException && !File.Exists(dir)))
+                    RecordIssue(stats, dir, ex);
                 continue;
             }
 
@@ -545,7 +746,10 @@ public static partial class GameScanner
             {
                 token.ThrowIfCancellationRequested();
                 var name = Path.GetFileName(file);
-                if (patterns.Count == 1 || patterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true)))
+                if (radioLayout && stats is not null && RadioFolders.Contains(Path.GetRelativePath(root, file)))
+                    RecordIssue(stats, file, new IOException("Expected a directory."));
+                if ((patterns.Count == 1 || patterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true)))
+                    && !IsLinked(new FileInfo(file), stats))
                     yield return file;
             }
 
@@ -567,12 +771,26 @@ public static partial class GameScanner
 
             foreach (var sub in subdirs)
             {
-                if (!SkipDirs.Contains(Path.GetFileName(sub)))
+                if (!SkipDirs.Contains(Path.GetFileName(sub)) && (!radioLayout || RadioFolders.Contains(Path.GetRelativePath(root, sub))))
                 {
                     stack.Push((sub, depth + 1));
                 }
             }
         }
+    }
+
+    private static bool IsLinked(FileSystemInfo path, ScanStats? stats)
+    {
+        try
+        {
+            if (path.LinkTarget is null) return false;
+            RecordIssue(stats, path.FullName, new IOException("Linked game radio path."));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            RecordIssue(stats, path.FullName, ex);
+        }
+        return true;
     }
 
     private static void RecordIssue(ScanStats? stats, string dir, Exception ex)

@@ -41,6 +41,7 @@ public sealed class BackupRow : ObservableObject
 public sealed partial class BackupsViewModel : ObservableObject
 {
     private readonly StationInfo? _station;
+    private readonly HashSet<int>? _availableStations;
 
     public string GamePath { get; }
 
@@ -48,10 +49,11 @@ public sealed partial class BackupsViewModel : ObservableObject
 
     public bool HasItems => Items.Count > 0;
 
-    public BackupsViewModel(string gamePath, StationInfo? station)
+    public BackupsViewModel(string gamePath, StationInfo? station, IEnumerable<StationInfo>? availableStations = null)
     {
         GamePath = gamePath;
         _station = station;
+        _availableStations = availableStations?.Select(s => s.Number).ToHashSet();
         Refresh();
     }
 
@@ -64,9 +66,14 @@ public sealed partial class BackupsViewModel : ObservableObject
     {
         Items.Clear();
 
-        foreach (var e in StationBackupService.List())
+        var entries = StationBackupService.List();
+        var resources = entries.Count == 0 || !Directory.Exists(GamePath) || (_station is null && GameScanner.FindExe(GamePath) is null)
+            ? null : GameScanner.ReadRadioResources(GamePath);
+        var label = resources is null ? "" : StationBackupService.GameLabel(GamePath, resources);
+        foreach (var e in entries)
         {
-            var can = _station is not null && StationBackupService.Matches(e.Manifest, GamePath, _station);
+            var can = resources is not null && (_station?.Number == e.Manifest.StationNumber
+                || _availableStations?.Contains(e.Manifest.StationNumber) == false) && StationBackupService.Matches(e.Manifest, label, resources);
             Items.Add(new BackupRow { Entry = e, CanRestore = can });
         }
 

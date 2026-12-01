@@ -162,7 +162,7 @@ public partial class MainWindow : Window
             Vm.RefreshNowPlaying();
         }
 
-        if (firstRun && !Vm.HasValidGamePath)
+        if (firstRun && !Vm.HasValidGamePath && !Vm.CanRestoreAll)
         {
             Close();
         }
@@ -234,9 +234,10 @@ public partial class MainWindow : Window
             return;
         }
 
+        var generation = Vm.BankLoadGeneration;
         var name = await InputDialog.ShowAsync(this, Str.BackupNameTitle, Str.BackupNameWatermark);
 
-        if (name is null)
+        if (name is null || !CheckLoadedBank(generation) || Vm.LoadedBankPath is not { } bankPath || Vm.LoadedBankStamp is not { } stamp)
         {
             return;
         }
@@ -262,7 +263,7 @@ public partial class MainWindow : Window
 
         try
         {
-            var entry = await Task.Run(() => StationBackupService.CreateFromEditor(name, gamePath, station, variant, sources, language, Log.Line));
+            var entry = await Task.Run(() => StationBackupService.CreateFromEditor(name, gamePath, station, variant, sources, language, bankPath, stamp, Log.Line));
             Vm.Status = string.Format(Str.StatusBackupSavedFmt, entry.Manifest.Name);
             if (entry.SkippedLanguages.Count > 0)
             {
@@ -452,7 +453,7 @@ public partial class MainWindow : Window
         if (!Vm.CanChangeSelection) return;
         var gamePath = Vm.Settings.GamePath;
         var generation = Vm.BankLoadGeneration;
-        var vm = new BackupsViewModel(gamePath, Vm.SelectedStation);
+        var vm = new BackupsViewModel(gamePath, Vm.SelectedStation, Vm.Stations);
         var w = new BackupsWindow { DataContext = vm };
         await w.ShowDialog(this);
 
@@ -479,7 +480,7 @@ public partial class MainWindow : Window
             await Vm.StopLoudnessAnalysisAsync();
             var (banks, langs) = await Task.Run(
                 async () => await StationBackupService.RestoreAsync(target, gamePath, settings, Log.Line));
-            await Dispatcher.UIThread.InvokeAsync(async () => await Vm.ReloadAsync());
+            await Dispatcher.UIThread.InvokeAsync(async () => await Vm.ReloadFromGameAsync());
             status = string.Format(Str.StatusBackupRestoredFmt, target.Manifest.Name, banks, langs);
         }
         catch (Exception ex)
@@ -510,14 +511,8 @@ public partial class MainWindow : Window
         var gamePath = Vm.Settings.GamePath;
         var generation = Vm.BankLoadGeneration;
 
-        if (!GameScanner.IsValid(gamePath))
+        if (!Vm.HasValidGamePath)
         {
-            return;
-        }
-
-        if (!BackupService.Has(gamePath))
-        {
-            Vm.Status = Str.StatusRestoreNoOriginal;
             return;
         }
 
@@ -547,9 +542,11 @@ public partial class MainWindow : Window
         try
         {
             await Vm.StopLoudnessAnalysisAsync();
-            var (banks, langs) = await Task.Run(() => BackupService.RestoreStation(gamePath, station, Log.Line));
-            await Dispatcher.UIThread.InvokeAsync(async () => await Vm.ReloadAsync());
+            var retained = new List<string>();
+            var (banks, langs) = await Task.Run(() => BackupService.RestoreStation(gamePath, station, Log.Line, retained.Add));
+            await Dispatcher.UIThread.InvokeAsync(async () => await Vm.ReloadFromGameAsync());
             status = string.Format(Str.StatusRestoreStationFmt, station.Name, banks, langs);
+            if (retained.Count > 0) status += string.Format(Str.StatusRetainedBackupsFmt, string.Join(", ", retained));
         }
         catch (Exception ex)
         {
@@ -572,15 +569,6 @@ public partial class MainWindow : Window
         if (!Vm.CanChangeSelection) return;
         var gamePath = Vm.Settings.GamePath;
         var generation = Vm.BankLoadGeneration;
-
-        var backups = await Task.Run(() => BackupService.Find(gamePath));
-        if (!CanRestoreSelection(gamePath, generation)) return;
-        if (backups.Count == 0)
-        {
-            Vm.SetCanRestoreAll(false);
-            Vm.Status = Str.StatusRestoreNoOriginal;
-            return;
-        }
 
         var running = await Task.Run(Vm.IsGameRunning);
         if (!CanRestoreSelection(gamePath, generation)) return;
@@ -607,12 +595,13 @@ public partial class MainWindow : Window
         try
         {
             await Vm.StopLoudnessAnalysisAsync();
-            var (restored, failed) = await Task.Run(() => BackupService.Restore(gamePath, backups, Log.Line));
-            if (Vm.HasValidGamePath) await Vm.ReloadAsync();
-            else await Vm.ReloadFromGameAsync();
+            var retained = new List<string>();
+            var (restored, failed) = await Task.Run(() => BackupService.Restore(gamePath, Log.Line, retained.Add));
+            await Vm.ReloadFromGameAsync();
             status = failed == 0
                 ? string.Format(Str.EditRestoredFmt, restored)
                 : string.Format(Str.EditRestoredFailedFmt, restored, failed);
+            if (retained.Count > 0) status += string.Format(Str.StatusRetainedBackupsFmt, string.Join(", ", retained));
         }
         catch (Exception ex)
         {
