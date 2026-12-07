@@ -140,6 +140,12 @@ public partial class MainWindow : Window
         return path;
     }
 
+    private void OnRadioScanWarning(object? sender, RoutedEventArgs e)
+    {
+        if (Vm.RadioScanWarning is { } message)
+            SafeAsync.Run(() => MessageDialog.ShowAsync(this, Str.DlgRadioScanWarningTitle, message, Str.BtnOk), "radio file warning", this);
+    }
+
     public async Task ShowSettingsAsync(bool firstRun = false)
     {
         if (!Vm.CanChangeSelection || !IsVisible) return;
@@ -150,19 +156,27 @@ public partial class MainWindow : Window
 
         await dialog.ShowDialog(this);
 
-        if (vm.Saved && ((Vm.HasResourceError && !Vm.HasUnsavedChanges)
-            || !string.Equals(prevPath, Vm.Settings.GamePath, StringComparison.OrdinalIgnoreCase)))
+        var pathChanged = !string.Equals(prevPath, Vm.Settings.GamePath, StringComparison.OrdinalIgnoreCase);
+        var resourcesChanged = !Vm.HasUnsavedChanges && (Vm.HasResourceError
+            || (vm.SavedScan is { } scan && Vm.HasGameResourceChanges(scan)));
+        if (vm.Saved && (pathChanged || resourcesChanged))
         {
             await Vm.ReloadFromGameAsync(vm.SavedScan);
         }
-        else if (vm.Saved)
+        else
         {
-            Vm.RefreshToolAvailability();
-            Vm.RecalcProjectedSize();
-            Vm.RefreshNowPlaying();
+            if (vm.LastScan is { } latest && (string.Equals(vm.GamePath, Vm.Settings.GamePath, StringComparison.OrdinalIgnoreCase)
+                || (!Vm.HasValidGamePath && !Vm.CanRestoreAll && latest is { IsValid: false, ExePath: not null })))
+                Vm.UpdateRadioScanWarning(latest);
+            if (vm.Saved)
+            {
+                Vm.RefreshToolAvailability();
+                Vm.RecalcProjectedSize();
+                Vm.RefreshNowPlaying();
+            }
         }
 
-        if (firstRun && !Vm.HasValidGamePath && !Vm.CanRestoreAll)
+        if (firstRun && !Vm.HasValidGamePath && !Vm.CanRestoreAll && !Vm.HasRadioScanWarning)
         {
             Close();
         }
@@ -244,14 +258,7 @@ public partial class MainWindow : Window
 
         var gamePath = Vm.Settings.GamePath;
         var language = Vm.SelectedLanguage?.FileName;
-        var sources = Vm.Tracks
-            .Select(t => new BackupTrackSource(
-                t.SoundName, t.IsCustom, t.IsReplacing, t.Replaced,
-                t.RestoreFsbPath ?? t.SourcePath, t.ReplacementPath,
-                t.RestoreFsbPath is not null ? -1 : t.SubIndex,
-                t.Title, t.Artist, t.SampleLength, t.SampleRate,
-                t.GainDb, t.Enabled, t.Markers, t.Normalization, t.BankId))
-            .ToList();
+        var tracks = Vm.Tracks.ToArray();
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
@@ -263,7 +270,8 @@ public partial class MainWindow : Window
 
         try
         {
-            var entry = await Task.Run(() => StationBackupService.CreateFromEditor(name, gamePath, station, variant, sources, language, bankPath, stamp, Log.Line));
+            var entry = await Task.Run(() => StationBackupService.CreateFromEditor(name, gamePath, station, variant,
+                tracks.Select(t => t.CreateBackupSource()).ToList(), language, bankPath, stamp, Log.Line));
             Vm.Status = string.Format(Str.StatusBackupSavedFmt, entry.Manifest.Name);
             if (entry.SkippedLanguages.Count > 0)
             {
@@ -912,11 +920,6 @@ public partial class MainWindow : Window
         }
         var vm = new EditWindowViewModel(track, Vm.Settings);
         
-        if (vm.CanEditMarkers && track.CanEditMarkers)
-        {
-            vm.PeaksLoader = () => Vm.LoadPeaksAsync(track);
-        }
-
         var dialog = new EditWindow { DataContext = vm };
         
         await dialog.ShowDialog(this);

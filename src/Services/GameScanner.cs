@@ -26,6 +26,19 @@ public static partial class GameScanner
         ResourceReadError,
         RadioBanksMissing,
         InvalidRadioResource,
+        NoMatchingStations,
+    }
+
+    public enum RadioResourceKind { Xml, Bank }
+
+    public sealed record RadioResourceFailure(
+        RadioResourceKind Kind,
+        string FileName,
+        string RelativePath,
+        GameScanIssue Issue,
+        string Reason)
+    {
+        public string? Location { get; init; }
     }
 
     public sealed record GameScanResult(
@@ -37,9 +50,11 @@ public static partial class GameScanner
         int BankCount)
     {
         public string GameName { get; init; } = "";
+        public IReadOnlyList<RadioResourceFailure> ResourceFailures { get; init; } = [];
         internal int Version { get; init; }
         internal IReadOnlyList<string> RadioBanks { get; init; } = [];
         internal IReadOnlyList<string> RadioLanguages { get; init; } = [];
+        public IReadOnlyList<string> SkippedLanguages => Resources?.SkippedLanguages ?? [];
         internal bool CanRestore { get; init; }
         internal RadioResources? Resources { get; init; }
         internal (string File, RadioInfo Radio)? ReferenceRadio { get; init; }
@@ -129,6 +144,7 @@ public static partial class GameScanner
             foreach (var pair in _overlay) _paths[pair.Key] = pair.Value;
             Languages = _paths.Keys.Where(IsLanguageFile).Order(StringComparer.Ordinal).ToArray();
             Banks = _paths.Keys.Where(name => !IsLanguageFile(name)).Order(StringComparer.Ordinal).ToArray();
+            AvailableBanks = Banks;
         }
 
         internal static string Key(string path)
@@ -195,24 +211,39 @@ public static partial class GameScanner
                 throw new IOException("Radio files changed on disk. Reload the game folder before building.");
         }
 
-        public string? LanguagePath(string name) => IsLanguageFile(name) ? _paths.GetValueOrDefault(name) : null;
+        public string? LanguagePath(string name) => Languages.Contains(name, StringComparer.OrdinalIgnoreCase) ? _paths.GetValueOrDefault(name) : null;
 
         public string? BankPath(string name) => _paths.GetValueOrDefault(name);
 
+        internal IEnumerable<string> StationBanks(RadioStationEditor station) => station.TrackBankNames()
+            .Union(Banks.Where(bank => RadioCatalog.TryParseBank(bank, out var number, out _) && number == station.Number),
+                StringComparer.OrdinalIgnoreCase);
+
+        internal bool HasSkippedStationBank(RadioStationEditor station) =>
+            SkippedBanks.Count > 0 && StationBanks(station).Any(SkippedBanks.Contains);
+
         public HashSet<ulong>? ReadStationIds(RadioStationEditor station, Dictionary<string, HashSet<ulong>?> idsByBank,
-            Action<string>? log)
+            Action<string>? log, Func<string, HashSet<ulong>?>? readForRemoval = null)
         {
+            var partial = HasSkippedStationBank(station);
+            if (partial && readForRemoval is null)
+            {
+                log?.Invoke($"reconcile: skipped station {station.Number} because one of its banks failed validation");
+                return null;
+            }
+
             var union = new HashSet<ulong>();
-            foreach (var bank in station.TrackBankNames())
+            foreach (var bank in partial ? StationBanks(station) : station.TrackBankNames())
             {
                 if (!idsByBank.TryGetValue(bank, out var ids))
                 {
                     var path = BankPath(bank);
-                    ids = path is null ? null : FevBank.ReadCompleteStblIdsFromFile(path);
+                    ids = path is null ? null : readForRemoval is null ? FevBank.ReadCompleteStblIdsFromFile(path) : readForRemoval(path);
                     idsByBank.Add(bank, ids);
                 }
                 if (ids is null)
                 {
+                    if (partial) throw new IOException(string.Format(Assets.Str.ErrRemoveUnverifiedTrackIdsFmt, bank));
                     log?.Invoke($"reconcile: could not verify track IDs for {bank}");
                     return null;
                 }
@@ -221,11 +252,31 @@ public static partial class GameScanner
             return union;
         }
 
-        public IReadOnlyList<string> Languages { get; }
+        internal IReadOnlyList<string> SkippedLanguages { get; private set; } = [];
+        internal IReadOnlyList<string> AvailableBanks { get; private set; }
+        internal IReadOnlySet<string> SkippedBanks { get; private set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal void ExcludeInvalidResources(IReadOnlyList<string> skippedLanguages, IEnumerable<string> skippedBanks)
+        {
+            SkippedLanguages = skippedLanguages;
+            SkippedBanks = skippedBanks.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (skippedLanguages.Count > 0) Languages = Languages.Except(skippedLanguages, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (SkippedBanks.Count > 0) AvailableBanks = Banks.Except(SkippedBanks, StringComparer.OrdinalIgnoreCase).ToArray();
+        }
+
+        internal RadioResources RefreshAfterBuild(string gamePath)
+        {
+            var current = ReadRadioResources(gamePath);
+            current.ExcludeInvalidResources(SkippedLanguages, SkippedBanks);
+            current.Languages = current.Languages.Intersect(Languages, StringComparer.OrdinalIgnoreCase).ToArray();
+            current.AvailableBanks = current.AvailableBanks.Intersect(AvailableBanks, StringComparer.OrdinalIgnoreCase).ToArray();
+            return current;
+        }
+
+        public IReadOnlyList<string> Languages { get; private set; }
 
         public IReadOnlyList<string> Banks { get; }
 
-        public IEnumerable<string> SelectedPaths => _paths.Values.Order(StringComparer.Ordinal);
     }
 
     private static int ResourceDirectoryRank(string relativePath)
@@ -315,7 +366,7 @@ public static partial class GameScanner
         }, CancellationToken.None);
     }
 
-    private static GameScanResult Scan(string gamePath, Func<string, IReadOnlySet<int>, RadioInfo?> validateResource,
+    private static GameScanResult Scan(string gamePath, Func<string, RadioResourceKind, RadioInfo?> validateResource,
         CancellationToken token, bool keepReferenceRadio = false, string? preferredLanguage = null)
     {
         token.ThrowIfCancellationRequested();
@@ -339,9 +390,6 @@ public static partial class GameScanner
         var resources = CollectResources(gamePath, stats, token);
         var langs = resources.Languages;
         var banks = resources.Banks;
-        var bankStations = new HashSet<int>();
-        foreach (var bank in banks)
-            if (RadioCatalog.TryParseBank(bank, out var number, out _)) bankStations.Add(number);
         var gameName = version switch
         {
             2 => "Forza Horizon 2 (Azimuth)",
@@ -349,31 +397,56 @@ public static partial class GameScanner
             _ => $"Forza Horizon {version}"
         };
 
+        var failures = new List<RadioResourceFailure>();
         GameScanResult Result(bool valid, GameScanIssue issue, string? detail) =>
             new(valid, issue, detail, exe, langs.Count, banks.Count) {
                 GameName = gameName, Version = version,
+                ResourceFailures = failures.ToArray(),
                 CanRestore = resources.Overrides.Any() || resources.Backups.Count > 0
             };
 
-        if (langs.Count == 0 || banks.Count == 0)
-        {
-            var issue = stats.OtherErrorDirs > 0 ? GameScanIssue.OtherError
-                      : stats.AccessDeniedDirs > 0 ? GameScanIssue.AccessDenied
-                      : stats.TransientLockDirs > 0 ? GameScanIssue.TransientLock
-                      : langs.Count == 0 ? GameScanIssue.LanguageFilesMissing : GameScanIssue.RadioBanksMissing;
-            return Result(false, issue, BuildDetail(stats));
-        }
-
-        var referenceFile = keepReferenceRadio ? ReferenceLanguage(langs, preferredLanguage) : null;
-        var referencePath = referenceFile is null ? null : resources.LanguagePath(referenceFile);
-        RadioInfo? referenceRadio = null;
-        foreach (var path in resources.SelectedPaths)
+        var languageOrder = keepReferenceRadio ? PrioritizeLanguages(langs, preferredLanguage).ToArray() : [];
+        var referenceRank = languageOrder.Length;
+        (string File, RadioInfo Radio)? referenceRadio = null;
+        var usableLanguages = new List<string>();
+        var skippedLanguages = new List<string>();
+        var usableBanks = new List<string>();
+        var bankErrors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string? firstXmlError = null;
+        string? matchingBankError = null;
+        (GameScanIssue Issue, string Detail)? firstBlockingFailure = null;
+        foreach (var key in banks.Concat(langs))
         {
             token.ThrowIfCancellationRequested();
+            var kind = IsLanguageFile(key) ? RadioResourceKind.Xml : RadioResourceKind.Bank;
+            var path = (kind == RadioResourceKind.Xml ? resources.LanguagePath(key) : resources.BankPath(key))!;
             try
             {
-                var radio = validateResource(path, bankStations);
-                if (path == referencePath) referenceRadio = radio;
+                var radio = validateResource(path, kind);
+                if (kind == RadioResourceKind.Bank)
+                {
+                    usableBanks.Add(key);
+                    continue;
+                }
+
+                if (radio is not null && RadioCatalog.Build(usableBanks, radio, log: false).Count == 0)
+                {
+                    if (matchingBankError is null && bankErrors.Count > 0
+                        && RadioCatalog.Build(bankErrors.Keys.ToArray(), radio, log: false).FirstOrDefault() is { } station)
+                        matchingBankError = bankErrors[station.BankName(station.Variants[0])];
+                    continue;
+                }
+
+                usableLanguages.Add(key);
+                if (keepReferenceRadio && radio is not null)
+                {
+                    var rank = Array.IndexOf(languageOrder, key);
+                    if (rank < referenceRank)
+                    {
+                        referenceRank = rank;
+                        referenceRadio = (key, radio);
+                    }
+                }
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or XmlException or InvalidDataException)
             {
@@ -385,43 +458,85 @@ public static partial class GameScanner
                     : (ex.HResult & 0xffff) is 32 or 33
                         ? GameScanIssue.TransientLock : GameScanIssue.ResourceReadError;
                 var logical = LogicalFileName(path);
+                var reason = issue switch
+                {
+                    GameScanIssue.TransientLock => "File is in use by another process.",
+                    GameScanIssue.EncryptedResources => "Access to the encrypted file was denied.",
+                    GameScanIssue.ResourceReadDenied => "Read access was denied.",
+                    _ => ex.Message
+                };
+                string? location = null;
+                if (ex is XmlException { LineNumber: > 0 } xml)
+                {
+                    location = new XmlException(string.Empty, null, xml.LineNumber, xml.LinePosition).Message.Trim();
+                    if (reason.EndsWith(location, StringComparison.Ordinal))
+                        reason = reason[..^location.Length].TrimEnd();
+                }
+                failures.Add(new RadioResourceFailure(kind, logical, Path.GetRelativePath(gamePath, path), issue, reason)
+                {
+                    Location = location
+                });
                 Log.Line($"GameScanner: resource.read.failed logical={JsonSerializer.Serialize(logical)} " +
                     $"path={JsonSerializer.Serialize(path)} attributes={attributes} exception={ex.GetType().Name} " +
                     $"hresult=0x{ex.HResult:X8} message={JsonSerializer.Serialize(ex.Message)}");
                 var detail = issue == GameScanIssue.InvalidRadioResource ? $"{path}: {ex.Message}" : $"{logical}: {path}";
-                return Result(false, issue, detail);
+                if (ex is XmlException && kind == RadioResourceKind.Xml)
+                {
+                    skippedLanguages.Add(key);
+                    firstXmlError ??= detail;
+                    continue;
+                }
+                if (issue == GameScanIssue.InvalidRadioResource && kind == RadioResourceKind.Bank)
+                {
+                    bankErrors.Add(key, detail);
+                    continue;
+                }
+                firstBlockingFailure ??= (issue, detail);
             }
         }
 
-        var partial = stats.AccessDeniedDirs > 0 || stats.TransientLockDirs > 0 || stats.OtherErrorDirs > 0;
         token.ThrowIfCancellationRequested();
+        if (langs.Count == 0 || banks.Count == 0)
+        {
+            var issue = stats.OtherErrorDirs > 0 ? GameScanIssue.OtherError
+                      : stats.AccessDeniedDirs > 0 ? GameScanIssue.AccessDenied
+                      : stats.TransientLockDirs > 0 ? GameScanIssue.TransientLock
+                      : langs.Count == 0 ? GameScanIssue.LanguageFilesMissing : GameScanIssue.RadioBanksMissing;
+            return Result(false, issue, BuildDetail(stats));
+        }
+        if (firstBlockingFailure is { } blocking)
+            return Result(false, blocking.Issue, blocking.Detail);
+        if (usableBanks.Count == 0 || (usableLanguages.Count == 0 && matchingBankError is not null))
+            return Result(false, GameScanIssue.InvalidRadioResource, matchingBankError ?? bankErrors.Values.FirstOrDefault());
+        if (skippedLanguages.Count == langs.Count)
+            return Result(false, GameScanIssue.InvalidRadioResource, firstXmlError);
+        if (usableLanguages.Count == 0)
+            return Result(false, GameScanIssue.NoMatchingStations, null);
+        resources.ExcludeInvalidResources(skippedLanguages, bankErrors.Keys);
+        var partial = stats.AccessDeniedDirs > 0 || stats.TransientLockDirs > 0 || stats.OtherErrorDirs > 0;
         return Result(true, partial ? GameScanIssue.PartialAccess : GameScanIssue.None, BuildDetail(stats)) with
         {
-            RadioBanks = banks,
-            RadioLanguages = langs,
+            RadioBanks = resources.AvailableBanks,
+            BankCount = resources.AvailableBanks.Count,
+            LanguageFileCount = usableLanguages.Count,
+            RadioLanguages = usableLanguages,
             Resources = resources,
-            ReferenceRadio = referenceRadio is not null ? (referenceFile!, referenceRadio) : null
+            ReferenceRadio = referenceRadio
         };
     }
 
     internal static string? ReferenceLanguage(IReadOnlyList<string> files, string? preferred = null) =>
-        files.FirstOrDefault(file => file == preferred)
-        ?? files.FirstOrDefault(file => file.StartsWith("RadioInfo_en", StringComparison.OrdinalIgnoreCase))
-        ?? files.FirstOrDefault();
+        PrioritizeLanguages(files, preferred).FirstOrDefault();
 
-    private static RadioInfo? ValidateResource(string path, IReadOnlySet<int> bankStations)
+    private static IEnumerable<string> PrioritizeLanguages(IReadOnlyList<string> files, string? preferred) =>
+        files.OrderByDescending(file => file == preferred)
+            .ThenByDescending(file => file.StartsWith("RadioInfo_en", StringComparison.OrdinalIgnoreCase));
+
+    private static RadioInfo? ValidateResource(string path, RadioResourceKind kind)
     {
-        if (!IsLanguageFile(LogicalFileName(path)))
-        {
-            FevBank.ValidateTrackBank(path);
-            return null;
-        }
-
-        var radio = RadioInfo.Load(path);
-        if (!radio.Document.Descendants("RadioStation").Any(st =>
-                int.TryParse((string?) st.Attribute("Number"), out var number) && bankStations.Contains(number)))
-            throw new InvalidDataException("RadioInfo has no station with an installed track bank.");
-        return radio;
+        if (kind == RadioResourceKind.Xml) return RadioInfo.Load(path);
+        FevBank.ValidateTrackBank(path);
+        return null;
     }
 
     private static FileAttributes? ResourceAttributes(string path)

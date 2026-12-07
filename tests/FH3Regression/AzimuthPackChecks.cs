@@ -19,6 +19,7 @@ internal static class AzimuthPackChecks
             new AppSettings { LoudnessNormalize = false });
         var frames = FevBank.ReadTrackInfoFromFile(encoded).First().Frames;
         await CheckShuffleRestoreAsync(root, encoded, frames);
+        await CheckMarkerResetAsync(root, encoded, frames);
         await CheckOverlayBackupAsync(root, empty, encoded, frames);
         await CheckBorrowedStationRestoreAsync(root, empty, encoded, frames);
         await CheckEmptyVariantAndLocalPlaybackAsync(root, empty, encoded, audio, frames);
@@ -117,6 +118,106 @@ internal static class AzimuthPackChecks
         Console.WriteLine("Verified FH2/FH3 Azimuth pack and backup roundtrips in both directions: raw and FSB audio, replacement/addition, localized metadata, native units, disabled tracks and encoded byte identity.");
     }
 
+    private static async Task CheckMarkerResetAsync(string root, string encoded, long frames)
+    {
+        const string bankName = "R1_Tracks";
+        const string name = "AUDIT_NATIVE";
+        var game = Directory.CreateDirectory(Path.Combine(root, "marker-reset")).FullName;
+        var bank = Path.Combine(game, bankName + ".bank");
+        File.Copy(encoded, bank);
+        var en = Path.Combine(game, "RadioInfo_EN.xml");
+        var fr = Path.Combine(game, "RadioInfo_FR.xml");
+        WriteRadio(en, 3, bankName, frames);
+        var radio = RadioInfo.Load(en);
+        radio.StationByNumber(1)!.ApplyReplacement(name, frames, 48000);
+        radio.StationByNumber(1)!.SetMarkers(name, new Dictionary<string, long> { ["DJDrop"] = 1234 });
+        radio.Save(en);
+        var sample = radio.Document.Descendants("Sample").Single(s => (string?)s.Attribute("SoundName") == name);
+        sample.Attribute("DJDrop")!.Remove();
+        sample.Add(new XElement("Marker", new XAttribute("Name", "DJDrop"), new XAttribute("Position", 5678)));
+        radio.Save(fr);
+        var vm = CreateVm(game, Path.GetFileName(en));
+        var defaults = MarkerDefaults.Snapshot();
+        try
+        {
+            MarkerDefaults.Apply(new Dictionary<string, string> { ["DJDrop"] = "", ["DJStart"] = "", ["TrackStart"] = "321s" });
+            var station = vm.SelectedStation!;
+            Set(vm, "_loadedBankPath", bank);
+            Set(vm, "_loadedSelection", (vm.SelectedLanguage!, station.Number, vm.SelectedVariant!));
+            for (var pass = 0; pass < 3; pass++)
+            {
+                if (pass == 2) MarkerDefaults.Apply(defaults.Keys.ToDictionary(key => key, _ => MarkerDefaults.Off));
+                var reference = GameScanner.RadioInfoPathByFile(game, Path.GetFileName(en))!;
+                vm.Tracks.Clear();
+                foreach (var track in BankReader.ReadTracks(bank, RadioInfo.Load(reference), 1).Tracks)
+                    vm.Tracks.Add(new TrackItemViewModel(track));
+                vm.ResetAllCustomMarkers();
+                var reset = vm.Tracks.Single(track => track.SoundName == name);
+                var editor = new EditWindowViewModel(reset);
+                Check(editor.AllMarkers.Single(field => field.Name == "DJDrop").IsOff, "Reset left DJDrop enabled in the editor.");
+                editor.Apply(reset);
+                var resources = typeof(GameScanner).GetMethod("ReadRadioResources",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, [game]);
+                await (Task)Method("BuildGameFilesAsync").Invoke(vm, [game, station, bankName, bank, reference,
+                    new[] { Path.GetFileName(fr) }, resources, vm.Tracks.Select(track => track.CreateBuildItem()).ToList(),
+                    vm.Settings, (Action<string>)(_ => { }), CancellationToken.None, null])!;
+                foreach (var file in new[] { en, fr })
+                {
+                    var path = GameScanner.RadioInfoPathByFile(game, Path.GetFileName(file))!;
+                    var saved = RadioInfo.Load(path);
+                    var markers = BankReader.ReadTracks(bank, saved, 1).Tracks.Single(track => track.SoundName == name).Markers!;
+                    var row = saved.Document.Descendants("Sample").Single(s => (string?)s.Attribute("SoundName") == name);
+                    Check((long?)row.Attribute("DJStart") == -1, "The XML retained the previous DJStart attribute.");
+                    Check(markers["DJDrop"] == -1 && markers["DJStart"] == -1 && markers["StingerStart"] == -1
+                        && markers["TrackStart"] == (pass == 2 ? -1 : 321), "Build did not preserve disabled and configured defaults in " + path);
+                    if (pass == 0 && file == fr)
+                    {
+                        row.SetAttributeValue("DJDrop", 999);
+                        row.SetAttributeValue("StingerStart", 345);
+                        saved.Save(path);
+                    }
+                    if (pass == 1 && file == fr)
+                        Check((long?)row.Attribute("DJDrop") == -1 && (long?)row.Attribute("StingerStart") == -1,
+                            "Reset did not synchronize the duplicate and derived XML markers.");
+                }
+            }
+
+            var pending = vm.Tracks.Single(t => t.SoundName == name);
+            pending.StageReplacement(Path.Combine(root, "azimuth-pack.wav"), "Pending", null, 0, resetMarkers: true);
+            MarkerDefaults.Apply(new Dictionary<string, string> { ["TrackStart"] = "321s" });
+            var exported = (ExportItem)Method("CreateExportItem").Invoke(null, [pending])!;
+            var archive = Path.Combine(root, "pending-reset.fhre");
+            await TrackPack.ExportAsync(archive, bankName, bank, [exported], null, null, default);
+            var sources = vm.Tracks.Select(t => (BackupTrackSource)typeof(TrackItemViewModel)
+                .GetMethod("CreateBackupSource", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .Invoke(t, null)!).ToArray();
+            var backup = StationBackupService.Create("pending-markers", game, station, "Tracks", sources);
+            try
+            {
+                MarkerDefaults.Reset();
+                var pack = TrackPack.Load(archive);
+                try
+                {
+                    vm.StageImportedReplace(pending, pack, pack.Manifest.Tracks.Single());
+                    Check(pending.SampleRate == 48000 && pending.SampleLength > 0 &&
+                        pending.Markers!["DJDrop"] == -1 && pending.Markers["TrackStart"] == 321,
+                        "Exporting before Build lost the selected marker defaults.");
+                }
+                finally { DeleteDirectory(pack.Dir, Path.Combine(AppPaths.TempBase, "import")); }
+                await StationBackupService.RestoreAsync(backup, game, vm.Settings);
+                foreach (var file in new[] { en, fr })
+                {
+                    var restored = RadioInfo.Load(GameScanner.RadioInfoPathByFile(game, Path.GetFileName(file))!);
+                    var markers = restored.StationByNumber(1)!.GetMarkers(name, 48000)!;
+                    Check(markers["DJDrop"] == -1 && markers["TrackStart"] == 321,
+                        "Manual backup before Build restored the old marker positions.");
+                }
+            }
+            finally { StationBackupService.Delete(backup); }
+        }
+        finally { MarkerDefaults.Apply(defaults); ReleaseVm(vm); }
+    }
+
     private static async Task CheckShuffleRestoreAsync(string root, string encoded, long frames)
     {
         var game = Directory.CreateDirectory(Path.Combine(root, "shuffle-restore-FH2")).FullName;
@@ -179,6 +280,10 @@ internal static class AzimuthPackChecks
                 var lists = doc.Descendants(version == 2 ? "Playlist" : "PlayList").ToArray();
                 var list = path == xml ? lists[0] : lists[1];
                 list.ReplaceNodes(list.Nodes().Reverse().ToArray());
+                if (version == 2)
+                    lists[1].Elements("Entry").Single(e => (string?)e.Attribute("SoundName") == "AUDIT_KEEP").SetAttributeValue("DJDrop", 618);
+                else
+                    doc.Descendants("Sample").Single(e => (string?)e.Attribute("SoundName") == "AUDIT_KEEP").SetAttributeValue("StingerStart", 6789);
                 doc.Save(path);
             }
             var radio = RadioInfo.Load(xml);
@@ -211,6 +316,14 @@ internal static class AzimuthPackChecks
             foreach (var path in new[] { xml, french })
             {
                 var editor = RadioInfo.Load(Effective(path)).StationByNumber(1)!;
+                var document = XDocument.Load(Effective(path));
+                if (version == 2)
+                {
+                    var entries = document.Descendants("Entry").Where(e => (string?)e.Attribute("SoundName") == "AUDIT_KEEP").ToArray();
+                    Check(entries.Length == 2 && (long?)entries[0].Attribute("DJDrop") != 618 && (long?)entries[1].Attribute("DJDrop") == 618,
+                        "Manual restore flattened FH2 playlist markers.");
+                }
+                else Check(editor.GetMarkers("AUDIT_KEEP")!["StingerStart"] == 6789, "Manual restore recalculated archived StingerStart.");
                 Check(PlaylistOrder(path, version).SequenceEqual(PlaylistOrder(Effective(path), version)),
                     $"FH{version} backup changed the saved playlist order in {Path.GetFileName(path)}.");
                 Check(string.IsNullOrEmpty(editor.GetSampleMeta("AUDIT_NATIVE")!.Value.Artist),

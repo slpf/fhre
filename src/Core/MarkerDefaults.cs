@@ -11,14 +11,14 @@ public static class MarkerDefaults
         ("TrackStart", "0%"),
         ("End", "100%"),
         ("DJStart", "-5"),
-        ("DJDrop", "15"),
+        ("DJDrop", "5"),
         ("DJSegment", "60%"),
         ("TrackDrop", "0%"),
-        ("TrackLoopStart", "0%"),
-        ("TrackLoopEnd", "100%"),
+        ("TrackLoopStart", ""),
+        ("TrackLoopEnd", ""),
         ("PostDrop", "70%"),
-        ("PostRaceLoopStart", "70%"),
-        ("PostRaceLoopEnd", "90%"),
+        ("PostRaceLoopStart", ""),
+        ("PostRaceLoopEnd", ""),
     ];
     
     public static readonly IReadOnlyDictionary<string, int> DefaultLabelRows = new Dictionary<string, int>
@@ -132,12 +132,7 @@ public static class MarkerDefaults
 
         foreach (var (name, _) in BaseDefaults)
         {
-            var frame = Resolve(Current[name], length, sampleRate);
-
-            if (frame >= 0)
-            {
-                result[name] = frame;
-            }
+            result[name] = Resolve(Current[name], length, sampleRate);
         }
 
         return result;

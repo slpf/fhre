@@ -23,7 +23,10 @@ public sealed record BuildItem(
     NormalizationOverride? Normalization = null,
     ulong? BankId = null,
     bool? ReplaceMetadata = null,
-    bool PreserveMarkers = false);
+    bool PreserveMarkers = false,
+    bool ReplaceAllMarkers = false,
+    bool RestoreOriginalMarkers = false,
+    bool EditedMarkersOnly = false);
 
 public sealed record AddedSample(string SoundName, long Frames, int SampleRate, string? DisplayName, string? Artist,
     bool Enabled, bool IsReplacement = false, bool? ReplaceMetadata = null, bool PreserveMarkers = false, int PreviousSampleRate = 0);

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -14,6 +15,8 @@ internal static class AccessChecks
         CheckGameFileTransaction(root);
         CheckMediaFolders(root);
         CheckPartialRestore(root);
+        CheckAvailableStations(root);
+        CheckRadioScanWarning();
         foreach (var obfuscated in new[] { false, true })
         {
             var game = Path.Combine(root, obfuscated ? "access-obfuscated" : "access-normal");
@@ -112,20 +115,270 @@ internal static class AccessChecks
             }
             Check(resources.All(p => File.ReadAllBytes(p).AsSpan().SequenceEqual(contents[p])), "A resource-read capability scan changed fixture content.");
             File.WriteAllBytes(bank, contents[bank][..25]);
-            CheckFailure(GameScanner.Scan(game), GameScanner.GameScanIssue.InvalidRadioResource, bank);
+            CheckSkippedBank(GameScanner.Scan(game), game, bank);
             Check(BankReader.ReadTracks(bank, RadioInfo.Load(english), 1).Error is not null,
                 "A truncated bank was loaded as an empty station.");
             File.WriteAllBytes(bank, contents[bank]);
-            File.WriteAllBytes(german, []);
-            CheckFailure(GameScanner.Scan(game), GameScanner.GameScanIssue.InvalidRadioResource, german);
-            File.WriteAllText(german, "<Radio><RadioStation");
-            CheckFailure(GameScanner.Scan(game), GameScanner.GameScanIssue.InvalidRadioResource, german);
-            File.WriteAllBytes(german, contents[german]);
+            CheckEmbeddedBankValidation(game, bank, contents[bank]);
+            CheckResourceFailureReport(game, bank, dlc, german);
+            CheckMalformedLanguages(game, english, french, german);
             CheckMainWindowResourceError(game);
             CheckSettingsScanDetails(game);
         }
         CheckSettingsPersistence(root);
         Console.WriteLine("Verified active resource selection, read diagnostics, bank and XML validation, shared reads and lock recovery.");
+    }
+
+    private static void CheckAvailableStations(string root)
+    {
+        var game = Directory.CreateDirectory(Path.Combine(root, "available-stations")).FullName;
+        File.WriteAllBytes(Path.Combine(game, "ForzaHorizon5.exe"), []);
+        var main = Path.Combine(game, "R1_Tracks.bank");
+        var variant = Path.Combine(game, "R1_Tracks_PDLC1.bank");
+        var other = Path.Combine(game, "R2_Tracks.bank");
+        var unrelated = Path.Combine(game, "R3_Tracks.bank");
+        foreach (var path in new[] { main, variant, other, unrelated }) UwpBuildChecks.WriteTemplate(path);
+        File.WriteAllText(Path.Combine(game, "RadioInfo_EN.xml"), """<Radio><RadioStation Number="1"/><RadioStation Number="2"/></Radio>""");
+        File.WriteAllText(Path.Combine(game, "RadioInfo_FR.xml"), """<Radio><RadioStation Number="1"/></Radio>""");
+        File.WriteAllText(Path.Combine(game, "RadioInfo_DE.xml"), """<Radio><RadioStation Number="2"/></Radio>""");
+        var vm = CreateVm(game, "RadioInfo_EN.xml");
+        try
+        {
+            vm.Settings.LastLanguage = "RadioInfo_EN.xml";
+            vm.Settings.LastStationBank = "R1_Tracks_";
+            Method("ApplyGameScan").Invoke(vm, [GameScanner.Scan(game)]);
+            Check(vm.SelectedVariant == "Tracks" && vm.Variants.Count == 2, "Fixture lost the base bank or DLC variant.");
+
+            File.WriteAllBytes(main, []);
+            var scan = GameScanner.Scan(game);
+            Method("ApplyGameScan").Invoke(vm, [scan]);
+            Check(scan.IsValid && vm.HasRadioScanWarning && scan.BankCount == 3 && vm.SelectedStation?.Number == 1
+                && vm.Variants.SequenceEqual(["PDLC1"]) && vm.SelectedVariant == "PDLC1",
+                "The editor did not fall back to a usable variant of the same station.");
+            vm.SelectedLanguage = vm.Languages.Single(l => l.FileName == "RadioInfo_FR.xml");
+            Method("RebuildStations").Invoke(vm, [null]);
+            Check(vm.Stations.Count == 1 && vm.Variants.SequenceEqual(["PDLC1"]),
+                "Changing language reintroduced a damaged variant.");
+
+            File.WriteAllBytes(variant, []);
+            vm.Settings.LastLanguage = "RadioInfo_FR.xml";
+            scan = GameScanner.Scan(game);
+            Method("ApplyGameScan").Invoke(vm, [scan]);
+            Check(scan.IsValid && scan.LanguageFileCount == 2 && vm.SelectedStation?.Number == 2
+                && vm.SelectedLanguage?.FileName == "RadioInfo_EN.xml"
+                && vm.Languages.All(l => l.FileName != "RadioInfo_FR.xml") && scan.ResourceFailures.Count == 2,
+                "The editor did not fall back to a supported language and station after losing all variants.");
+
+            File.WriteAllBytes(other, []);
+            scan = GameScanner.Scan(game);
+            Check(!scan.IsValid && scan.Issue == GameScanner.GameScanIssue.InvalidRadioResource
+                && scan.ResourceFailures.Count == 3 && scan.ResourceFailures.All(failure => failure.Kind == GameScanner.RadioResourceKind.Bank),
+                "A healthy bank without a matching station hid the relevant bank failures.");
+
+            UwpBuildChecks.WriteTemplate(main);
+            var repaired = GameScanner.Scan(game);
+            var hasChanges = Method("HasGameResourceChanges");
+            Check((bool)hasChanges.Invoke(vm, [repaired])!, "A rescan of the same folder ignored a repaired bank.");
+            Method("ApplyGameScan").Invoke(vm, [repaired]);
+            Check(vm.SelectedStation?.Number == 1 && vm.SelectedVariant == "Tracks"
+                && vm.Languages.Any(language => language.FileName == "RadioInfo_FR.xml")
+                && !(bool)hasChanges.Invoke(vm, [repaired])!, "The catalog did not adopt the repaired resources.");
+            UwpBuildChecks.WriteTemplate(variant);
+            UwpBuildChecks.WriteTemplate(other);
+            Method("ApplyGameScan").Invoke(vm, [GameScanner.Scan(game)]);
+            Check(!vm.HasRadioScanWarning, "Repairing the last damaged bank left the warning button visible.");
+        }
+        finally { ReleaseVm(vm); }
+    }
+
+    private static void CheckRadioScanWarning()
+    {
+        var vm = (MainWindowViewModel)RuntimeHelpers.GetUninitializedObject(typeof(MainWindowViewModel));
+        var report = typeof(MainWindowViewModel).GetProperty("RadioScanWarning", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var visibilityChanges = 0;
+        vm.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(vm.HasRadioScanWarning)) visibilityChanges++; };
+        string? Warning(GameScanner.GameScanResult scan)
+        {
+            Method("UpdateRadioScanWarning").Invoke(vm, [scan]);
+            var text = (string?)report.GetValue(vm);
+            Check(vm.HasRadioScanWarning == (text is not null), "Warning button visibility and its report disagree.");
+            return text;
+        }
+        var clean = new GameScanner.GameScanResult(true, GameScanner.GameScanIssue.None, null, "ForzaHorizon5.exe", 2, 1);
+        Check(Warning(clean) is null && Warning(clean with { IsValid = false, ExePath = null }) is null,
+            "A clean scan or a scan without an installation displayed a warning.");
+
+        var xmlPath = Path.Combine("media", "RadioInfo_DE.xml");
+        var bankPath = Path.Combine("mediapc", "R2_Tracks.bank");
+        var partial = clean with
+        {
+            ResourceFailures = [
+                new(GameScanner.RadioResourceKind.Xml, "RadioInfo_DE.xml", xmlPath, GameScanner.GameScanIssue.InvalidRadioResource,
+                    "Unexpected end of file.") { Location = "Line 4, position 2." },
+                new(GameScanner.RadioResourceKind.Bank, "R2_Tracks.bank", bankPath, GameScanner.GameScanIssue.InvalidRadioResource,
+                    "Invalid track table.")]
+        };
+        var warning = Warning(partial);
+        Check(warning?.Split(Environment.NewLine).SequenceEqual(
+            [Str.DlgRadioScanPartial, "", $"File: {xmlPath}", "Reason: Unexpected end of file.", "Line 4, position 2.",
+             "", $"File: {bankPath}", "Reason: Invalid track table."]) == true,
+            "The warning did not separate files, reasons and optional XML locations.");
+
+        var blocked = partial with { IsValid = false, Issue = GameScanner.GameScanIssue.NoMatchingStations };
+        warning = Warning(blocked);
+        Check(warning?.StartsWith(Str.DlgRadioScanBlocked + Environment.NewLine + Str.ErrScanNoMatchingStations, StringComparison.Ordinal) == true
+            && warning.Contains(bankPath), "A blocked scan lost its outcome or file list.");
+        Check(Warning(blocked with { ResourceFailures = [] }) == Str.ErrScanNoMatchingStations,
+            "A recognized installation without matching stations lost its blocking reason.");
+        Check(Warning(clean with { Issue = GameScanner.GameScanIssue.PartialAccess, Detail = "locked folder" })?.Contains("locked folder") == true,
+            "A partially accessible installation lost its warning.");
+        Check(Warning(clean) is null && visibilityChanges == 2, "The warning button did not appear and disappear on rescan.");
+    }
+
+    private static void CheckEmbeddedBankValidation(string game, string bank, byte[] templateBytes)
+    {
+        var template = new FevBank(templateBytes);
+        var fsb = new byte[60 + 16 + 64];
+        "FSB5"u8.CopyTo(fsb);
+        BinaryPrimitives.WriteUInt32LittleEndian(fsb.AsSpan(4), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(fsb.AsSpan(8), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(fsb.AsSpan(12), 16);
+        BinaryPrimitives.WriteUInt32LittleEndian(fsb.AsSpan(20), 64);
+        BinaryPrimitives.WriteUInt64LittleEndian(fsb.AsSpan(60), 64UL << 34);
+        BinaryPrimitives.WriteUInt64LittleEndian(fsb.AsSpan(68), (64UL << 34) | (1UL << 7));
+        var stbl = FevBank.BuildStbl([(1UL, 0), (2UL, 1)]);
+        try
+        {
+            File.WriteAllBytes(bank, template.FillEmpty(stbl, fsb));
+            CheckReadable(GameScanner.Scan(game));
+
+            var missingReference = File.ReadAllBytes(bank);
+            var sndh = missingReference.AsSpan().IndexOf("SNDH"u8);
+            missingReference.AsSpan(sndh + 12, 8).Clear();
+            File.WriteAllBytes(bank, missingReference);
+            var missingScan = GameScanner.Scan(game);
+            CheckSkippedBank(missingScan, game, bank);
+            Check(missingScan.ResourceFailures.Single().Reason.Contains("SNDH")
+                && BankReader.ReadTracks(bank, null, 1).Error is not null,
+                "An embedded FSB5 with a missing reference was loaded as streamed audio.");
+
+            void CheckRejected(byte[] entries, byte[] audio, string reason)
+            {
+                File.WriteAllBytes(bank, template.FillEmpty(entries, audio));
+                var scan = GameScanner.Scan(game);
+                CheckSkippedBank(scan, game, bank);
+                Check(scan.ResourceFailures.Single().Reason.Contains(reason, StringComparison.Ordinal),
+                    $"The scan omitted the reason for invalid embedded audio: {reason}");
+            }
+
+            CheckRejected(FevBank.BuildStbl([(1UL, 0), (2UL, 2)]), fsb, "outside the FSB5 sample table");
+            CheckRejected(FevBank.BuildStbl([(1UL, 0), (2UL, 0)]), fsb, "Duplicate STBL sample index");
+            var brokenHeader = (byte[])fsb.Clone();
+            BinaryPrimitives.WriteUInt32LittleEndian(brokenHeader.AsSpan(8), 3);
+            CheckRejected(stbl, brokenHeader, "FSB5 sample header region is invalid");
+            CheckRejected(stbl, fsb[..^1], "FSB5 header or data region lies outside the bank");
+        }
+        finally
+        {
+            File.WriteAllBytes(bank, templateBytes);
+        }
+    }
+
+    private static void CheckResourceFailureReport(string game, string bank, string dlc, string german)
+    {
+        var originals = new[] { bank, dlc, german }.ToDictionary(path => path, File.ReadAllBytes);
+        try
+        {
+            File.WriteAllBytes(bank, []);
+            File.WriteAllBytes(dlc, originals[dlc][..25]);
+            File.WriteAllText(german, "<Radio>\n<RadioStation>\n</Radio>");
+            var scan = GameScanner.Scan(game);
+            Check(!scan.IsValid && scan.Issue == GameScanner.GameScanIssue.InvalidRadioResource
+                && scan.ResourceFailures.Count == 3, "The scanner did not report all damaged radio files.");
+            var xmlFailure = scan.ResourceFailures.Single(failure => failure.Kind == GameScanner.RadioResourceKind.Xml);
+            var location = new System.Xml.XmlException(string.Empty, null, 3, 3).Message.Trim();
+            Check(xmlFailure.Location == location && !xmlFailure.Reason.Contains(location, StringComparison.Ordinal)
+                && scan.ResourceFailures.Where(failure => failure.Kind == GameScanner.RadioResourceKind.Bank).All(failure => failure.Location is null),
+                "The scanner lost the XML error location, duplicated it in the reason, or assigned a location to a bank.");
+            var settings = new AppSettings();
+            var picker = new SettingsWindowViewModel(settings);
+            var select = typeof(SettingsWindowViewModel).GetMethod("SelectGamePathAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            ((Task)select.Invoke(picker, [game])!).GetAwaiter().GetResult();
+            var lastScan = (GameScanner.GameScanResult?)typeof(SettingsWindowViewModel)
+                .GetProperty("LastScan", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(picker);
+            Check(lastScan?.ResourceFailures.SequenceEqual(scan.ResourceFailures) == true
+                && !picker.IsValid && !picker.Saved && settings.GamePath != game,
+                "Selecting a blocked installation lost its warning details or saved the invalid path.");
+            foreach (var path in originals.Keys)
+            {
+                var name = GameScanner.LogicalFileName(path);
+                var entry = scan.ResourceFailures.Single(failure => failure.FileName == name);
+                var kind = path == german ? GameScanner.RadioResourceKind.Xml : GameScanner.RadioResourceKind.Bank;
+                Check(entry.Kind == kind && entry.RelativePath == Path.GetRelativePath(game, path)
+                    && entry.Issue == GameScanner.GameScanIssue.InvalidRadioResource && !string.IsNullOrWhiteSpace(entry.Reason),
+                    $"The failure report lost details for {name}.");
+            }
+
+            var access = ScanResources(game, path =>
+            {
+                if (SamePath(path, bank)) throw new IOException("Sharing violation.", unchecked((int)0x80070020));
+                if (SamePath(path, dlc)) throw new IOException("CRC read failure.", unchecked((int)0x80070017));
+                if (SamePath(path, german)) throw new UnauthorizedAccessException("Access denied.");
+                ReadOne(path);
+            });
+            Check(access.ResourceFailures.Count == 3 && access.ResourceFailures.Select(failure => failure.Issue).ToHashSet()
+                .SetEquals([GameScanner.GameScanIssue.TransientLock, GameScanner.GameScanIssue.ResourceReadError,
+                    GameScanner.GameScanIssue.ResourceReadDenied])
+                && access.ResourceFailures.Any(failure => failure.Reason == "CRC read failure."),
+                "The scanner did not distinguish file access failures in a mixed scan.");
+        }
+        finally
+        {
+            foreach (var (path, bytes) in originals) File.WriteAllBytes(path, bytes);
+        }
+    }
+
+    private static void CheckMalformedLanguages(string game, string english, string french, string german)
+    {
+        var files = new[] { english, french, german }.ToDictionary(path => path, File.ReadAllBytes);
+        var vm = CreateVm(game, "RadioInfo_EN.xml");
+        try
+        {
+            File.WriteAllText(german, "<Radio><RadioStation");
+            vm.Settings.LastLanguage = "RadioInfo_DE.xml";
+            var scan = GameScanner.Scan(game);
+            Method("ApplyGameScan").Invoke(vm, [scan]);
+            Check(scan.IsValid && scan.LanguageFileCount == 2 && vm.SelectedLanguage?.FileName == "RadioInfo_EN.xml"
+                && vm.Languages.All(l => l.FileName != "RadioInfo_DE.xml") && vm.Stations.Count > 0
+                && scan.SkippedLanguages.SequenceEqual(["RadioInfo_DE.xml"]) && !vm.HasResourceError
+                && scan.ResourceFailures.Single().FileName == "RadioInfo_DE.xml",
+                "A malformed preferred localization blocked or broadened the editor selection.");
+            File.WriteAllBytes(english, []);
+            scan = GameScanner.Scan(game);
+            Method("ApplyGameScan").Invoke(vm, [scan]);
+            Check(scan.IsValid && vm.Languages.Single().FileName == "RadioInfo_FR.xml"
+                && scan.SkippedLanguages.ToHashSet().SetEquals(["RadioInfo_EN.xml", "RadioInfo_DE.xml"]),
+                "A single usable localization did not remain available.");
+            File.WriteAllText(french, "<Radio/>");
+            scan = GameScanner.Scan(game);
+            Check(!scan.IsValid && scan.Issue == GameScanner.GameScanIssue.NoMatchingStations
+                && scan.ResourceFailures.All(failure => failure.FileName != "RadioInfo_FR.xml"),
+                "A readable XML without matching stations was classified as damaged.");
+            File.WriteAllBytes(french, []);
+            scan = GameScanner.Scan(game);
+            Check(!scan.IsValid && scan.Issue == GameScanner.GameScanIssue.InvalidRadioResource && !string.IsNullOrEmpty(scan.Detail),
+                "An installation with no parseable localization lost its fatal XML diagnostic.");
+            foreach (var (path, bytes) in files) File.WriteAllBytes(path, bytes);
+            var repaired = GameScanner.Scan(game);
+            CheckReadable(repaired);
+            Method("ApplyGameScan").Invoke(vm, [repaired]);
+            Check(repaired.SkippedLanguages.Count == 0 && vm.Languages.Any(l => l.FileName == "RadioInfo_DE.xml"),
+                "A repaired localization remained excluded on rescan.");
+        }
+        finally
+        {
+            ReleaseVm(vm);
+        }
     }
 
     private static void CheckMediaFolders(string root)
@@ -317,6 +570,13 @@ internal static class AccessChecks
         var noBanks = GameScanner.Scan(folder);
         Check(!noBanks.IsValid && noBanks.Issue == GameScanner.GameScanIssue.RadioBanksMissing,
             "A game without station banks was accepted.");
+        Check(noBanks.ResourceFailures.Count == 0, "A readable XML was blamed for missing banks.");
+        File.WriteAllText(xml, "<Radio");
+        var missingBanksAndBrokenXml = GameScanner.Scan(folder);
+        Check(missingBanksAndBrokenXml.Issue == GameScanner.GameScanIssue.RadioBanksMissing
+            && missingBanksAndBrokenXml.ResourceFailures.Single().FileName == "RadioInfo_EN.xml",
+            "The scanner skipped XML validation when no banks were present.");
+        File.WriteAllText(xml, SyntheticChecks.Xml());
 
         var bank = Path.Combine(folder, "R1_Tracks.assets.bank");
         File.WriteAllText(bank, "live bank");
@@ -532,7 +792,8 @@ internal static class AccessChecks
 
     private static void CheckReadable(GameScanner.GameScanResult result)
     {
-        Check(result.IsValid && result.Issue == GameScanner.GameScanIssue.None, "Readable resources failed capability scanning: " + JsonSerializer.Serialize(result));
+        Check(result.IsValid && result.Issue == GameScanner.GameScanIssue.None && result.ResourceFailures.Count == 0,
+            "Readable resources failed capability scanning: " + JsonSerializer.Serialize(result));
         CheckCounts(result);
     }
 
@@ -542,6 +803,15 @@ internal static class AccessChecks
         CheckCounts(result);
         Check(result.Detail?.Contains(Path.GetFileName(target), StringComparison.OrdinalIgnoreCase) == true,
             "Resource failure diagnostics omitted the inaccessible physical filename.");
+    }
+
+    private static void CheckSkippedBank(GameScanner.GameScanResult result, string game, string path)
+    {
+        Check(result.IsValid && result.BankCount == 1 && result.LanguageFileCount == 3,
+            "A broken bank blocked a usable variant of the same station.");
+        var failure = result.ResourceFailures.Single();
+        Check(failure.Kind == GameScanner.RadioResourceKind.Bank && failure.Issue == GameScanner.GameScanIssue.InvalidRadioResource
+            && failure.RelativePath == Path.GetRelativePath(game, path), "The scan omitted the skipped bank diagnostic.");
     }
 
     private static void CheckCounts(GameScanner.GameScanResult result) => Check(result.ExePath is not null

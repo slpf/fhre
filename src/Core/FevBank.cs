@@ -134,15 +134,16 @@ public sealed class FevBank
         }
     }
 
-    internal static int ValidateTrackBank(string path)
+    internal static void ValidateTrackBank(string path)
     {
         using var stream = File.OpenRead(path);
-        return ReadTrackProject(stream).Tracks.Count;
+        var (list, tracks) = ReadTrackProject(stream);
+        ReadEmbeddedSamples(stream, list, tracks, out _);
     }
 
     private static (byte[] List, List<(ulong Id, int Index)> Tracks) ReadTrackProject(Stream stream)
     {
-        var (ids, declared) = ReadStblInfo(stream, requireComplete: true, out var list);
+        var (ids, declared) = ReadStblInfo(stream, requireComplete: true, out var list, validateSoundReference: true);
         if (list is null || declared < 0 || ids.Count != declared)
             throw new InvalidDataException("Invalid or incomplete RIFF/FEV track bank.");
         var tracks = ParseStblEntries(list);
@@ -151,7 +152,8 @@ public sealed class FevBank
         return (list, tracks);
     }
 
-    private static (HashSet<ulong> Ids, int Declared) ReadStblInfo(Stream fs, bool requireComplete, out byte[]? project)
+    private static (HashSet<ulong> Ids, int Declared) ReadStblInfo(Stream fs, bool requireComplete, out byte[]? project,
+        bool validateSoundReference = false)
     {
         project = null;
         var ids = new HashSet<ulong>();
@@ -185,6 +187,7 @@ public sealed class FevBank
         }
         var hasFormat = false;
         var hasSound = false;
+        long soundStart = 0, soundEnd = 0;
         var declared = -1;
         var emptyTemplate = false;
         var hdr = new byte[8];
@@ -223,11 +226,21 @@ public sealed class FevBank
                 {
                     if (!requireComplete) break;
                     hasSound = true;
+                    soundStart = fs.Position;
+                    soundEnd = soundStart + size;
                 }
                 fs.Seek(size, SeekOrigin.Current);
             }
             if ((size & 1) != 0 && (!requireComplete || id != "SND " || fs.Position != riffEnd))
                 fs.Seek(1, SeekOrigin.Current);
+        }
+        if (validateSoundReference && project is not null)
+        {
+            var (offset, size) = ParseSndh(project);
+            if (offset == 0 && size == 0 && soundEnd > soundStart)
+                throw new InvalidDataException("SNDH has no FSB5 reference for the embedded audio.");
+            if ((offset != 0 || size != 0) && (offset < soundStart || size <= 0 || (long)offset + size > soundEnd))
+                throw new InvalidDataException("SNDH points outside the SND chunk.");
         }
         return requireComplete && hasFormat && hasSound != emptyTemplate && fs.Position == riffEnd
             ? (ids, declared)
@@ -290,16 +303,11 @@ public sealed class FevBank
     internal static List<BankTrack> ReadTrackInfo(Stream stream, out int mode, out long audioBytes)
     {
         var (list, stbl) = ReadTrackProject(stream);
-        var (fsbOffset, fsbSize) = ParseSndh(list);
-        mode = 0;
+        var samples = ReadEmbeddedSamples(stream, list, stbl, out mode);
         audioBytes = 0;
-        if (fsbOffset == 0 && fsbSize == 0)
+        if (samples is null)
             return stbl.Select(track => new BankTrack(track.Id, track.Index, 0, 0)).ToList();
 
-        var (region, _) = ReadFsbRegion(stream, fsbOffset, fsbSize);
-        var samples = Fsb5.ReadLayout(region).Samples;
-        ValidateTrackIndices(stbl, samples.Count);
-        mode = (int) U32(region, 24);
         audioBytes = samples.Sum(sample => sample.Header.Length + AlignDataLength(sample.DataLen));
         return stbl.Select(track =>
         {
@@ -309,6 +317,20 @@ public sealed class FevBank
                 Bytes = sample.Header.Length + AlignDataLength(sample.DataLen)
             };
         }).ToList();
+    }
+
+    private static List<Fsb5.SampleLayout>? ReadEmbeddedSamples(Stream stream, byte[] list,
+        List<(ulong Id, int Index)> tracks, out int mode)
+    {
+        var (fsbOffset, fsbSize) = ParseSndh(list);
+        mode = 0;
+        if (fsbOffset == 0 && fsbSize == 0) return null;
+
+        var (region, _) = ReadFsbRegion(stream, fsbOffset, fsbSize);
+        var samples = Fsb5.ReadLayout(region).Samples;
+        ValidateTrackIndices(tracks, samples.Count);
+        mode = (int) U32(region, 24);
+        return samples;
     }
 
     internal static void ValidateTrackIndices(List<(ulong Id, int Index)> tracks, int sampleCount)

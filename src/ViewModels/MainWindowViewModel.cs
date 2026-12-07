@@ -45,6 +45,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     public bool IsBusy => IsBuilding || IsAddingTracks || IsBackingUp || IsTesting || IsExporting || IsImporting;
     private string? _resourceError;
+    internal string? RadioScanWarning { get; private set; }
+    public bool HasRadioScanWarning => RadioScanWarning is not null;
     public bool HasResourceError => _resourceError is not null;
     public bool CanBuild => _resourceError is null && CanChangeSelection && !PlaylistLow && Tools.CanBuild;
     public bool CanChangeSelection => !IsBusy && !IsLoading && !_confirmingSwitch;
@@ -349,9 +351,41 @@ public sealed partial class MainWindowViewModel : ObservableObject
         }
     }
 
+    internal void UpdateRadioScanWarning(GameScanner.GameScanResult scan)
+    {
+        var wasVisible = HasRadioScanWarning;
+        RadioScanWarning = FormatRadioScanWarning(scan);
+        if (wasVisible != HasRadioScanWarning) OnPropertyChanged(nameof(HasRadioScanWarning));
+    }
+
+    private static string? FormatRadioScanWarning(GameScanner.GameScanResult scan)
+    {
+        var partialAccess = scan.Issue == GameScanner.GameScanIssue.PartialAccess;
+        if (scan.ResourceFailures.Count == 0)
+            return scan.ExePath is not null && (!scan.IsValid || partialAccess) ? SettingsWindowViewModel.FormatScanError(scan) : null;
+
+        var summary = scan.IsValid ? Str.DlgRadioScanPartial : Str.DlgRadioScanBlocked;
+        if (partialAccess || (!scan.IsValid && !scan.ResourceFailures.Any(failure => failure.Issue == scan.Issue)))
+            summary += Environment.NewLine + SettingsWindowViewModel.FormatScanError(scan);
+
+        var details = scan.ResourceFailures.Select(failure =>
+        {
+            var path = failure.RelativePath;
+            if (!string.Equals(Path.GetFileName(path), failure.FileName, StringComparison.OrdinalIgnoreCase))
+                path += $" ({failure.FileName})";
+            var entry = string.Format(Str.DlgRadioScanFileFmt, path) + Environment.NewLine
+                + string.Format(Str.DlgRadioScanReasonFmt, failure.Reason);
+            return failure.Location is { } location ? entry + Environment.NewLine + location : entry;
+        });
+        return string.Join(Environment.NewLine + Environment.NewLine, details.Prepend(summary));
+    }
+
     private void ApplyGameScan(GameScanner.GameScanResult scan)
     {
+        UpdateRadioScanWarning(scan);
         var wasSuppressed = _suppressReload;
+        var previousStation = SelectedStation?.Number;
+        var previousVariant = SelectedVariant;
         _suppressReload = true;
 
         try
@@ -397,7 +431,10 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 Languages.Insert(0, new LangOption("ALL", AllLanguagesFile));
             }
 
-            SelectedLanguage = Languages.FirstOrDefault(l => l.FileName == Settings.LastLanguage)
+            var lastLanguage = Settings.LastLanguage;
+            if (lastLanguage is not null && lastLanguage != AllLanguagesFile && !scan.RadioLanguages.Contains(lastLanguage))
+                lastLanguage = GameScanner.ReferenceLanguage(scan.RadioLanguages);
+            SelectedLanguage = Languages.FirstOrDefault(l => l.FileName == lastLanguage)
                 ?? Languages.FirstOrDefault(l => l.FileName == AllLanguagesFile)
                 ?? Languages.FirstOrDefault();
 
@@ -415,12 +452,21 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
             SelectedStation = Stations.FirstOrDefault(s => s.Prefix == Settings.LastStationBank)
                 ?? Stations.FirstOrDefault();
+            if (SelectedStation?.Number == previousStation && previousVariant is not null && Variants.Contains(previousVariant))
+                SelectedVariant = previousVariant;
         }
         finally
         {
             _suppressReload = wasSuppressed;
         }
     }
+
+    internal bool HasGameResourceChanges(GameScanner.GameScanResult scan) =>
+        !scan.IsValid
+        || !scan.RadioBanks.SequenceEqual(_radioResources?.AvailableBanks ?? [], StringComparer.OrdinalIgnoreCase)
+        || !scan.RadioLanguages.SequenceEqual(
+            Languages.Where(language => language.FileName != AllLanguagesFile).Select(language => language.FileName),
+            StringComparer.OrdinalIgnoreCase);
 
     private RadioInfo? ReadSelectedRadio(out string? error)
     {
@@ -466,7 +512,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     {
         var radio = ReadSelectedRadio(out var error);
         var stations = radio is null ? [] : RadioCatalog.Build(
-            radioBanks ?? _radioResources?.Banks ?? GameScanner.RadioBankNames(Settings.GamePath), radio);
+            radioBanks ?? _radioResources?.AvailableBanks ?? GameScanner.RadioBankNames(Settings.GamePath), radio);
         if (stations.Count == 0)
         {
             Status = error ?? Str.ErrScanNoMatchingStations;
@@ -685,11 +731,13 @@ public sealed partial class MainWindowViewModel : ObservableObject
         }
         _radio = radio;
         _radioForFile = ViewLanguageFile();
-        var path = _radioResources is null ? GameScanner.BankPath(Settings.GamePath, bank) : _radioResources.BankPath(bank);
-
-        var result = path is null
-            ? new BankReadResult([], "bank file not found")
-            : await Task.Run(() => BankReader.ReadTracks(path, radio, station.Number));
+        var resources = _radioResources;
+        var path = resources is null ? GameScanner.BankPath(Settings.GamePath, bank) : resources.BankPath(bank);
+        var (result, otherActive) = await Task.Run(() =>
+        {
+            var read = path is null ? new BankReadResult([], "bank file not found") : BankReader.ReadTracks(path, radio, station.Number);
+            return (read, CountOtherActiveTracks(resources, radio.StationByNumber(station.Number), bank, read));
+        });
         var baseSize = result.Snapshot?.Stamp.Length ?? 0;
         var baseMode = result.Mode == 0 ? 15 : result.Mode;
         if (baseMode == 10) await XmaEncoderService.CheckAsync(Log.Line);
@@ -717,8 +765,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
             _projectedTotalBytes = baseSize;
             _sizeIsApprox = false;
 
-            var stEditor = _radio?.StationByNumber(station.Number);
-            _otherBanksActive = Math.Max(0, (stEditor?.FreeRoamActiveCount() ?? 0) - Tracks.Count(t => t.Enabled));
+            _otherBanksActive = otherActive;
 
             if (_baseBankMode == 10) RecalcProjectedSize();
             else Recount();
@@ -748,12 +795,22 @@ public sealed partial class MainWindowViewModel : ObservableObject
         }
     }
     
-    private static int ReconcileStation(RadioStationEditor editor, GameScanner.RadioResources resources,
-        Dictionary<string, HashSet<ulong>?> idsByBank, IReadOnlySet<ulong>? candidates = null)
+    private static int CountOtherActiveTracks(GameScanner.RadioResources? resources, RadioStationEditor? station,
+        string selectedBank, BankReadResult selected)
     {
-        var union = resources.ReadStationIds(editor, idsByBank, Log.Line);
-        if (union is null || (union.Count == 0 && candidates is null)) return 0;
-        return editor.ReconcileTracks(union, Lookup.SoundNameToId, Log.Line, candidates);
+        if (station is null || selected.Snapshot is null) return 0;
+        if (resources is null || !resources.HasSkippedStationBank(station))
+            return Math.Max(0, station.FreeRoamActiveCount() - selected.Tracks.Count(track => track.Enabled));
+
+        var otherIds = new HashSet<ulong>();
+        foreach (var name in resources.StationBanks(station))
+        {
+            if (!name.Equals(selectedBank, StringComparison.OrdinalIgnoreCase) && !resources.SkippedBanks.Contains(name)
+                && resources.BankPath(name) is { } path && FevBank.ReadCompleteStblIdsFromFile(path) is { } ids)
+                otherIds.UnionWith(ids);
+        }
+        otherIds.ExceptWith(selected.Snapshot.Ids);
+        return station.FreeRoamActiveCount(otherIds);
     }
 
     private static int NextCustomSeq(IEnumerable<TrackItemViewModel> list)
@@ -989,19 +1046,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         Status = string.Format(Str.StatusMarkersResetFmt, count);
     }
 
-    private static bool IsResetEligible(TrackItemViewModel t)
-    {
-        if (t.IsCustom || t.IsReplacing || t.Replaced)
-        {
-            return true;
-        }
-
-        if (t.UsesMilliseconds) return false;
-        return t.Markers is { } m
-            && m.TryGetValue("DJStart", out var dj) && dj >= 0
-            && m.TryGetValue("StingerStart", out var ss) && ss >= 0
-            && Math.Abs(dj - ss - 1000) > 5000;
-    }
+    private static bool IsResetEligible(TrackItemViewModel t) => t.IsCustom || t.IsReplacing || t.Replaced;
 
     public string? SaveAllMarkers()
     {
@@ -1547,7 +1592,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
             var markerRate = track.Replaced ? track.SampleRate : track.BankSampleRate;
             var mk = editor.GetMarkers(track.SoundName, markerRate);
-            track.SetAllMarkers(mk is { Count: > 0 } ? new Dictionary<string, long>(mk) : null);
+            track.UseOriginalMarkers(mk is { Count: > 0 } ? new Dictionary<string, long>(mk) : null);
         }
 
         if (track.Replaced)
@@ -1686,7 +1731,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
         try
         {
-            var items = selected.Select(CreateExportItem).ToArray();
+            var items = await Task.Run(() => selected.Select(CreateExportItem).ToArray());
             await TrackPack.ExportAsync(outPath, bankName, bankPath, items, Progress, Log.Line, default, bankStamp);
             Status = string.Format(Str.StatusExportedFmt, items.Length, Path.GetFileName(outPath));
         }
@@ -1703,8 +1748,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     private static ExportItem CreateExportItem(TrackItemViewModel track)
     {
-        var rate = track.SampleRate;
-        var frames = track.SampleLength;
+        var (frames, rate, markers) = track.ArchiveTiming();
         if (track.UsesFileSource)
         {
             if (rate <= 0) rate = track.BankSampleRate > 0 ? track.BankSampleRate : 48000;
@@ -1714,7 +1758,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
         var role = track.IsCustom ? "custom" : track.Replaced || track.IsReplacing ? "replacement" : "default";
         return new ExportItem(track.UsesFileSource ? track.FileSource : track.RestoreFsbPath, track.SubIndex,
-            track.Title, track.Artist, frames, rate, track.GainDb, track.Enabled, role, track.Markers,
+            track.Title, track.Artist, frames, rate, track.GainDb, track.Enabled, role, markers,
             track.UsesFileSource && !track.IsFileSourceFsb ? track.Normalization : null, track.BankId);
     }
 
@@ -1745,6 +1789,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
     {
         if (imported.SampleRate < 0 || imported.SampleLength < 0)
             throw new InvalidDataException($"Track '{imported.DisplayName ?? imported.Id}' has invalid sample timing.");
+        if (imported.Markers?.Keys.FirstOrDefault(name => !RadioStationEditor.MarkerNames.Contains(name)) is { } unknown)
+            throw new InvalidDataException($"Track '{imported.DisplayName ?? imported.Id}' has an unknown marker '{unknown}'.");
 
         var sourceRate = imported.SampleRate;
         var isFsb = audioPath.EndsWith(".fsb", StringComparison.OrdinalIgnoreCase);
@@ -1915,7 +1961,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
             return;
         }
         var resources = _radioResources ?? GameScanner.ReadRadioResources(gamePath);
-        var bankPath = resources.BankPath(bankName);
+        var bankPath = resources.AvailableBanks.Contains(bankName, StringComparer.OrdinalIgnoreCase) ? resources.BankPath(bankName) : null;
         if (bankPath is null)
         {
             Status = string.Format(Str.StatusBuildBankNotFoundFmt, bankName);
@@ -1983,6 +2029,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 })));
             if (written == 0 && savedXml == 0)
             {
+                foreach (var track in Tracks) track.ClearMarkerEdits();
                 HasUnsavedChanges = false;
                 Status = Str.StatusBuildNoChanges;
                 return;
@@ -2005,7 +2052,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
                      + (dead > 0 ? string.Format(Str.StatusBuiltCleanedFmt, dead) : "");
 
             _radioForFile = null;
-            _radioResources = await Task.Run(() => GameScanner.ReadRadioResources(gamePath));
+            _radioResources = await Task.Run(() => resources.RefreshAfterBuild(gamePath));
             SetCanRestoreAll(true);
             try { await LoadAsync(); }
             catch (Exception ex) { Log.Line("reload after build failed: " + ex); }
@@ -2065,6 +2112,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
         CancellationToken ct, Action? beginCommit)
     {
         ct.ThrowIfCancellationRequested();
+        if (!resources.AvailableBanks.Contains(bankName, StringComparer.OrdinalIgnoreCase))
+            throw new IOException(string.Format(Str.StatusBuildBankNotFoundFmt, bankName));
         using var transaction = new GameFileTransaction(GameScanner.MediaRoot(gamePath, true));
         transaction.EnsureGameClosed();
 
@@ -2104,6 +2153,12 @@ public sealed partial class MainWindowViewModel : ObservableObject
             var occupied = resources.Languages.SelectMany(language => ReadRadio(resources.LanguagePath(language)!).CustomSoundNames())
                 .Select(Lookup.SoundNameToId).ToHashSet();
             CheckAvailableIds(occupied);
+            foreach (var name in resources.SkippedBanks)
+            {
+                ct.ThrowIfCancellationRequested();
+                CheckAvailableIds(FevBank.ReadCompleteStblIdsFromFile(resources.BankPath(name)!)
+                    ?? throw new IOException(string.Format(Str.ErrBuildUnverifiedTrackIdsFmt, name)));
+            }
         }
         var bankChanges = items.Count != originalIds.Count
             || items.Any(item => item.IsNewCustom || item.IsReplacement || item.RestoreFromBak)
@@ -2128,6 +2183,21 @@ public sealed partial class MainWindowViewModel : ObservableObject
         var currentIds = outputIds;
         var idsByBank = new Dictionary<string, HashSet<ulong>?>(StringComparer.OrdinalIgnoreCase) { [bankName] = currentIds };
         var removed = originalIds.Where(id => !currentIds.Contains(id)).ToHashSet();
+        HashSet<ulong>? ReadForRemoval(string path)
+        {
+            try { return FevBank.ReadCompleteStblIds(transaction.HoldBankForReading(path)); }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { return null; }
+        }
+
+        int ReconcileStation(RadioStationEditor editor, bool onlyRemoved = false)
+        {
+            var candidates = onlyRemoved || resources.HasSkippedStationBank(editor) || !editor.TrackBankNames().Any() ? removed : null;
+            if (candidates is { Count: 0 }) return 0;
+            var union = resources.ReadStationIds(editor, idsByBank, Log.Line, removed.Count > 0 ? ReadForRemoval : null);
+            if (union is null || (union.Count == 0 && candidates is null)) return 0;
+            return editor.ReconcileTracks(union, Lookup.SoundNameToId, Log.Line, candidates);
+        }
+
         var refStation = refRadio.StationByNumber(station.Number)
             ?? throw new InvalidOperationException($"station #{station.Number} not found in RadioInfo");
         var enabled = items.Where(item => HasRadioIdentity(item) && refStation.IsEnabled(item.SoundName) != item.Enabled)
@@ -2135,20 +2205,33 @@ public sealed partial class MainWindowViewModel : ObservableObject
         RestoreMissingCustomMetadata(items, refStation, station.Number, refPath, bankPath, resources, ReadRadio);
 
         var restored = items.Where(item => item.RestoreFromBak).Select(item => item.SoundName).ToHashSet(StringComparer.Ordinal);
-        var refBackup = ReadTempoBackup(resources, refPath, restored);
+        var markerRestores = items.Where(item => item.RestoreFromBak || item.RestoreOriginalMarkers).ToArray();
+        RadioInfo? OriginalRadio(string path) => markerRestores.Length > 0 && resources.OriginalPath(path) is { } original
+            ? RadioInfo.Load(original) : null;
+        void RestoreMarkers(RadioStationEditor editor, RadioInfo? backup)
+        {
+            var baseline = editor.Number is { } number ? backup?.StationByNumber(number) : null;
+            foreach (var item in markerRestores)
+            {
+                if (baseline is not null) editor.RestoreOriginalMarkersFrom(baseline, item.SoundName);
+                if ((item.RestoreOriginalMarkers || item.ReplaceAllMarkers) && item.Markers is { Count: > 0 } edits)
+                    editor.SetMarkers(item.SoundName, edits, item.MarkerSampleRate);
+            }
+        }
+        var refBackup = OriginalRadio(refPath);
         var (changedMeta, changedMarkers) = ApplyRadioInfo(refRadio, station, bankName, addedSamples, items);
-        RestoreTempo(refStation, refBackup, restored);
-        var dead = ReconcileStation(refStation, resources, idsByBank, refStation.TrackBankNames().Any() ? null : removed);
+        RestoreMarkers(refStation, refBackup);
+        var dead = ReconcileStation(refStation);
 
         var markerRates = items.ToDictionary(i => i.SoundName, i => i.MarkerSampleRate);
-        var sharedChanges = addedSamples.Count > 0 || changedMarkers.Count > 0 || removed.Count > 0;
+        var sharedChanges = addedSamples.Count > 0 || changedMarkers.Count > 0 || removed.Count > 0 || markerRestores.Length > 0;
         if (sharedChanges)
         {
             foreach (var editor in refRadio.StationsForBank(bankName, station.Number))
             {
                 ApplySharedAudio(editor, addedSamples, changedMarkers, markerRates, restored);
-                RestoreTempo(editor, refBackup, restored);
-                if (removed.Count > 0) dead += ReconcileStation(editor, resources, idsByBank, removed);
+                RestoreMarkers(editor, refBackup);
+                if (removed.Count > 0) dead += ReconcileStation(editor, onlyRemoved: true);
             }
         }
 
@@ -2166,23 +2249,23 @@ public sealed partial class MainWindowViewModel : ObservableObject
             ct.ThrowIfCancellationRequested();
             var radio = ReadRadio(path);
             var original = new XDocument(radio.Document);
-            var backup = ReadTempoBackup(resources, path, restored);
+            var backup = OriginalRadio(path);
             var editor = requested.Contains(path) ? radio.StationByNumber(station.Number) : null;
             if (editor is not null)
             {
                 selectedStations.Add(editor);
                 ApplyLocalizedRadio(editor, refStation, bankName, items.Count > 0, currentIds, addedSamples,
                     changedMeta, changedMarkers, markerRates, enabled, restored);
-                RestoreTempo(editor, backup, restored);
-                dead += ReconcileStation(editor, resources, idsByBank, editor.TrackBankNames().Any() ? null : removed);
+                RestoreMarkers(editor, backup);
+                dead += ReconcileStation(editor);
             }
             if (sharedChanges)
             {
                 foreach (var consumer in radio.StationsForBank(bankName, editor is null ? null : station.Number))
                 {
                     ApplySharedAudio(consumer, addedSamples, changedMarkers, markerRates, restored);
-                    RestoreTempo(consumer, backup, restored);
-                    if (removed.Count > 0) dead += ReconcileStation(consumer, resources, idsByBank, removed);
+                    RestoreMarkers(consumer, backup);
+                    if (removed.Count > 0) dead += ReconcileStation(consumer, onlyRemoved: true);
                 }
             }
             documents.Add((radio, path, original));
@@ -2210,8 +2293,18 @@ public sealed partial class MainWindowViewModel : ObservableObject
             {
                 foreach (var name in resources.Banks.Where(name => !name.Equals(bankName, StringComparison.OrdinalIgnoreCase)))
                 {
-                    var input = transaction.HoldBankForReading(resources.BankPath(name)!);
-                    CheckAvailableIds(FevBank.ReadCompleteStblIds(input));
+                    HashSet<ulong> ids;
+                    try
+                    {
+                        var input = transaction.HoldBankForReading(resources.BankPath(name)!);
+                        ids = FevBank.ReadCompleteStblIds(input);
+                    }
+                    catch (Exception ex) when (resources.SkippedBanks.Contains(name)
+                        && ex is IOException or InvalidDataException or UnauthorizedAccessException)
+                    {
+                        throw new IOException(string.Format(Str.ErrBuildUnverifiedTrackIdsFmt, name), ex);
+                    }
+                    CheckAvailableIds(ids);
                 }
             }
             resources.VerifySelection(gamePath);
@@ -2247,15 +2340,6 @@ public sealed partial class MainWindowViewModel : ObservableObject
             }
             items[index] = item with { DisplayName = title };
         }
-    }
-
-    private static RadioInfo? ReadTempoBackup(GameScanner.RadioResources resources, string path, IReadOnlySet<string> restoredNames) =>
-        restoredNames.Count > 0 && resources.OriginalPath(path) is { } original ? RadioInfo.Load(original) : null;
-
-    private static void RestoreTempo(RadioStationEditor editor, RadioInfo? backup, IReadOnlySet<string> restoredNames)
-    {
-        if (backup is null || editor.Number is not { } number || backup.StationByNumber(number) is not { } original) return;
-        foreach (var name in restoredNames) editor.RestoreTempoFrom(original, name);
     }
 
     private static void ApplyLocalizedRadio(
@@ -2393,10 +2477,11 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
         foreach (var it in radioItems)
         {
-            if (it.Markers is { Count: > 0 } mk)
+            if (!it.RestoreFromBak && !it.RestoreOriginalMarkers && it.Markers is { Count: > 0 } mk)
             {
-                var adapted = MarkerPresetService.AdaptMarkers(mk, editor.UsesMilliseconds, it.MarkerSampleRate, editor.UsesTrackBreakDown);
-                if (it.PreserveMarkers || !MarkersEqual(editor.GetMarkers(it.SoundName, it.MarkerSampleRate), adapted))
+                var adapted = it.EditedMarkersOnly ? mk
+                    : MarkerPresetService.AdaptMarkers(mk, editor.UsesMilliseconds, it.MarkerSampleRate, editor.UsesTrackBreakDown);
+                if (it.EditedMarkersOnly || it.ReplaceAllMarkers || it.PreserveMarkers || !MarkersEqual(editor.GetMarkers(it.SoundName, it.MarkerSampleRate), adapted))
                 {
                     changedMarkers[it.SoundName] = adapted;
                     editor.SetMarkers(it.SoundName, adapted, it.MarkerSampleRate);

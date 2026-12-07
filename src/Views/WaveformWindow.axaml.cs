@@ -364,12 +364,6 @@ public partial class WaveformWindow : Window
         var ct = search.Token;
         try
         {
-            if (Vm.Peaks is null)
-            {
-                Vm.IsSuggesting = true;
-                await Vm.EnsurePeaksAsync();
-            }
-
             var samples = Vm.Peaks;
             if (samples is null || ct.IsCancellationRequested)
             {

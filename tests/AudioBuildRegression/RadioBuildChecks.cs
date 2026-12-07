@@ -28,7 +28,7 @@ internal static class RadioBuildChecks
             File.WriteAllText(Path.Combine(game, file), $"""
                 <Radio><RadioStation Number="1" Name="Test"><Banks><Bank Name="{bankName}"/></Banks>
                   <SampleList Type="Track"><Sample SoundName="{stock}" DisplayName="Stock" Artist="{file}"
-                    SampleLength="144000" SampleRate="48000" End="143999"><BPM Start="0" Value="128"/></Sample></SampleList>
+                    SampleLength="144000" SampleRate="48000" End="143999" DJDrop="{(file == english ? 123 : 456)}"><BPM Start="0" Value="128"/></Sample></SampleList>
                   <PlayList Type="FreeRoam"><Entry Name="{stock}"/></PlayList>
                 </RadioStation></Radio>
                 """);
@@ -38,12 +38,19 @@ internal static class RadioBuildChecks
         var originals = new[] { bank, Path.Combine(game, english), Path.Combine(game, german) }
             .ToDictionary(path => Path.Combine(media, Path.GetFileName(path)), File.ReadAllBytes);
         foreach (var (path, bytes) in originals) File.WriteAllBytes(path, bytes);
+        File.WriteAllBytes(Path.Combine(installation, "ForzaHorizon6.exe"), []);
+        var damaged = Path.Combine(game, "RadioInfo_FR.xml");
+        File.WriteAllText(damaged, "<Radio");
         var vm = (MainWindowViewModel) RuntimeHelpers.GetUninitializedObject(typeof(MainWindowViewModel));
         const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
         typeof(MainWindowViewModel).GetField("<Settings>k__BackingField", fields)!.SetValue(vm, settings);
         var loadedRadio = typeof(MainWindowViewModel).GetField("_loadedRadio", fields)!;
         var build = typeof(MainWindowViewModel).GetMethod("BuildGameFilesAsync", fields)!;
-        var resources = typeof(GameScanner).GetMethod("ReadRadioResources", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [installation]);
+        var scan = GameScanner.Scan(installation);
+        Check(scan.IsValid && scan.LanguageFileCount == 2, "A malformed third localization blocked radio edits.");
+        var resources = typeof(GameScanner.GameScanResult).GetProperty("Resources", fields)!.GetValue(scan)!;
+        var editorResources = typeof(MainWindowViewModel).GetField("_radioResources", fields)!;
+        editorResources.SetValue(vm, resources);
         var station = RadioCatalog.Build(installation, Load(english)).Single();
         RadioInfo Load(string file) => RadioInfo.Load(Path.Combine(game, file));
         List<BuildItem> Read(string file) => BankReader.ReadTracks(bank, Load(file), 1).Tracks
@@ -103,6 +110,8 @@ internal static class RadioBuildChecks
             "A late import ID conflict modified the station or reverted an external bank update.");
         File.WriteAllBytes(sibling, emptySibling);
         await Build(german, [..Read(german), custom]);
+        resources = resources.GetType().GetMethod("RefreshAfterBuild", fields)!.Invoke(resources, [installation])!;
+        editorResources.SetValue(vm, resources);
         await Build(english, Read(english), [german]);
         Check(Load(german).StationByNumber(1)!.GetSampleMeta(custom.SoundName)?.DisplayName == custom.DisplayName,
             "A reference locale without a sample deleted the other locale's metadata.");
@@ -131,6 +140,15 @@ internal static class RadioBuildChecks
         }
         List<TrackItemViewModel> ReadForReplacement() => BankReader.ReadTracks(bank, Load(english), 1).Tracks
             .Select(track => new TrackItemViewModel(track)).ToList();
+        var partial = ReadForReplacement();
+        var stockTrack = partial.Single(track => track.SoundName == stock);
+        var draft = new EditWindowViewModel(stockTrack);
+        draft.AllMarkers.Single(marker => marker.Name == "TrackStart").Position = 371;
+        draft.Apply(stockTrack);
+        await Build(english, partial.Select(track => track.CreateBuildItem()).ToList(), [german]);
+        var localizedMarkers = Load(german).StationByNumber(1)!.GetMarkers(stock)!;
+        Check(localizedMarkers["TrackStart"] == 371 && localizedMarkers["DJDrop"] == 24000,
+            "A stock marker edit overwrote another locale's untouched position.");
         var preserveTags = ReadForReplacement().Select(track =>
         {
             track.StageReplacement(replacementAudio, "Unused", null, 1, resetMarkers: false, replaceMetadata: false);
@@ -185,6 +203,8 @@ internal static class RadioBuildChecks
         foreach (var file in new[] { english, german })
         {
             var row = Load(file).Document.Descendants("Sample").Single(sample => (string?) sample.Attribute("SoundName") == stock);
+            Check((long?)row.Attribute("DJDrop") == (file == english ? 123 : 456),
+                "Restore default did not read the individual language's original markers.");
             Check((string?) row.Element("BPM")?.Attribute("Value") == "128" && row.Attribute("Replaced") is null,
                 "Restoring a track lost its original BPM or kept its replacement flag.");
         }
@@ -196,6 +216,81 @@ internal static class RadioBuildChecks
         await Build(english, Read(english).Where(item => item.SoundName != custom.SoundName).ToList());
         Check(Load(english).Document.DescendantNodes().OfType<XComment>().Any(comment => comment.Value == note),
             "Deleting a track removed an unrelated playlist comment.");
+
+        const string siblingTrack = "SIBLING_TRACK";
+        foreach (var file in new[] { english, german })
+        {
+            var document = Load(file);
+            var node = document.Document.Descendants("RadioStation").Single();
+            if (file == english) node.Element("Banks")!.Add(new XElement("Bank", new XAttribute("Name", secondBank)));
+            node.Element("SampleList")!.Add(new XElement("Sample", new XAttribute("SoundName", siblingTrack)));
+            node.Element("PlayList")!.Add(new XElement("Entry", new XAttribute("Name", siblingTrack)));
+            document.Save(Path.Combine(game, file));
+        }
+        File.WriteAllBytes(sibling, []);
+        scan = GameScanner.Scan(installation);
+        Check(scan.IsValid && scan.BankCount == 1 && scan.ResourceFailures.Count == 2,
+            "The partial scan did not isolate the damaged bank and XML.");
+        resources = typeof(GameScanner.GameScanResult).GetProperty("Resources", fields)!.GetValue(scan)!;
+        editorResources.SetValue(vm, resources);
+
+        await Build(english, Read(english).Select(item => item.SoundName == stock ? replacement : item).ToList(), [german]);
+        resources = resources.GetType().GetMethod("RefreshAfterBuild", fields)!.Invoke(resources, [installation])!;
+        editorResources.SetValue(vm, resources);
+        await Build(english, Read(english).Select(item => item with { DisplayName = "Edited with damaged sibling" }).ToList(), [german]);
+        foreach (var file in new[] { english, german })
+        {
+            var siblingEntry = Load(file).StationByNumber(1)!.ReadTracks().Single(track => track.SoundName == siblingTrack);
+            Check(siblingEntry.Enabled, "Building removed playlist metadata belonging to a skipped bank.");
+        }
+        Check(new FileInfo(sibling).Length == 0 && File.ReadAllText(damaged) == "<Radio",
+            "Building rewrote a skipped file.");
+        var fresh = custom with { SoundName = Naming.MakeSoundName(99) };
+        await RejectAsync(() => Build(english, [..Read(english), fresh]), "could not verify track IDs");
+
+        var extra = Path.Combine(game, "R1_Tracks_CU2.assets.bank");
+        var template = new FevBank(originalBank);
+        File.WriteAllBytes(extra, template.WithStblAndFsb(FevBank.BuildStbl([(Lookup.SoundNameToId(siblingTrack), 0)]),
+            template.ExtractFsb5()));
+        var countOther = typeof(MainWindowViewModel).GetMethod("CountOtherActiveTracks", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var countRadio = Load(english);
+        var selected = BankReader.ReadTracks(bank, countRadio, 1);
+        int OtherCount(GameScanner.GameScanResult result) => (int)countOther.Invoke(null,
+            [result.GetType().GetProperty("Resources", fields)!.GetValue(result), countRadio.StationByNumber(1), bankName, selected])!;
+        Check(OtherCount(scan) == 0 && OtherCount(GameScanner.Scan(installation)) == 1,
+            "The playlist minimum did not distinguish available audio from entries in a skipped bank.");
+        File.Delete(extra);
+
+        var brokenAudio = File.ReadAllBytes(competingBank);
+        var fsbOffset = brokenAudio.AsSpan().IndexOf("FSB5"u8);
+        Check(fsbOffset >= 0, "The test bank has no embedded audio.");
+        brokenAudio[fsbOffset] = 0;
+        File.WriteAllBytes(sibling, brokenAudio);
+        await Build(english, [..Read(english), fresh], [german]);
+        Check(Read(english).Any(item => item.SoundName == fresh.SoundName) && File.ReadAllBytes(sibling).SequenceEqual(brokenAudio),
+            "The editor did not add a track when the skipped bank still had a verifiable track table.");
+
+        var withoutFresh = Read(english).Where(item => item.SoundName != fresh.SoundName).ToList();
+        File.WriteAllBytes(sibling, []);
+        var beforeDelete = File.ReadAllBytes(bank);
+        await RejectAsync(() => Build(english, withoutFresh, [german]), "could not verify track IDs");
+        Check(File.ReadAllBytes(bank).SequenceEqual(beforeDelete) && Load(english).StationByNumber(1)!.GetSampleMeta(fresh.SoundName) is not null,
+            "An unverifiable deletion changed the bank or XML.");
+        File.WriteAllBytes(sibling, brokenAudio);
+        await Build(english, withoutFresh, [german]);
+        foreach (var file in new[] { english, german })
+        {
+            var document = Load(file);
+            Check(!document.Document.Descendants().Attributes().Any(attribute => attribute.Value == fresh.SoundName)
+                && document.StationByNumber(1)!.ReadTracks().Any(track => track.SoundName == siblingTrack && track.Enabled),
+                "Deleting a verified track left playlist references or removed unrelated metadata.");
+        }
+
+        File.WriteAllBytes(sibling, emptySibling);
+        File.WriteAllText(damaged, """<Radio><RadioStation Number="1"/></Radio>""");
+        scan = GameScanner.Scan(installation);
+        Check(scan.IsValid && scan.LanguageFileCount == 3 && scan.BankCount == 2 && scan.ResourceFailures.Count == 0,
+            "A rescan did not restore the repaired resources.");
         Check(originals.All(file => File.ReadAllBytes(file.Key).SequenceEqual(file.Value) && !File.Exists(file.Key + ".bak")),
             "Building MediaPC changed files in Media.");
         Console.WriteLine("Verified RadioInfo conflicts, cross-language custom tracks, ID reservations, localized metadata and BPM restoration.");

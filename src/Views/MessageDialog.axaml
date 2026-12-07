@@ -9,10 +9,11 @@
         SizeToContent="Height"
         Title="{x:Static assets:Str.TitleNotice}">
     <Grid RowDefinitions="*,Auto">
-        <StackPanel Margin="20" Spacing="12">
+        <ScrollViewer Margin="20" MaxHeight="360" HorizontalScrollBarVisibility="Disabled"
+                      VerticalScrollBarVisibility="Auto">
             <TextBlock x:Name="MessageText" Foreground="{DynamicResource TxtMute}"
                        FontSize="13" TextWrapping="Wrap" LineHeight="19"/>
-        </StackPanel>
+        </ScrollViewer>
         <Border Grid.Row="1" Background="{DynamicResource Bg2}"
                 BorderBrush="{DynamicResource LineSoft}" BorderThickness="0,1,0,0" Padding="20,13">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10">

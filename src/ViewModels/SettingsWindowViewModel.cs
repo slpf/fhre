@@ -13,7 +13,8 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
 
     public string AppVersion => $"v{Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "0.0.0"}";
 
-    [ObservableProperty] private string _gamePath;
+    private string _gamePath;
+    public string GamePath => _gamePath;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowError))]
@@ -93,7 +94,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
 
     public bool Saved { get; private set; }
     internal GameScanner.GameScanResult? SavedScan { get; private set; }
-    private GameScanner.GameScanResult? _validatedScan;
+    internal GameScanner.GameScanResult? LastScan { get; private set; }
 
     public SettingsWindowViewModel(AppSettings settings)
     {
@@ -112,7 +113,11 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
         Validate();
     }
 
-    partial void OnGamePathChanged(string value) => _ = ValidateAsync();
+    internal Task SelectGamePathAsync(string path)
+    {
+        SetProperty(ref _gamePath, path, nameof(GamePath));
+        return ValidateAsync();
+    }
 
     private DispatcherTimer? _dotsTimer;
     private int _dots;
@@ -160,7 +165,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
         var token = cts.Token;
 
         var path = GamePath;
-        _validatedScan = null;
+        LastScan = null;
         Error = "";
         GameLine = "";
         ExeLine = "";
@@ -182,14 +187,13 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
         }
         catch (OperationCanceledException)
         {
-
         }
         catch (Exception ex)
         {
             if (token.IsCancellationRequested) return;
             Log.Line($"GameScanner failed for \"{path}\": {ex}");
-            ApplyGameScan(new GameScanner.GameScanResult(false, GameScanner.GameScanIssue.OtherError,
-                ex.Message, null, 0, 0));
+            var result = new GameScanner.GameScanResult(false, GameScanner.GameScanIssue.OtherError, ex.Message, null, 0, 0);
+            ApplyGameScan(result);
         }
         finally
         {
@@ -205,7 +209,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
     private void ApplyGameScan(GameScanner.GameScanResult result)
     {
         IsValid = result.IsValid || result.CanRestore;
-        _validatedScan = IsValid ? result : null;
+        LastScan = result;
         var found = result.ExePath is not null || result.LanguageFileCount > 0 || result.BankCount > 0;
         GameLine = result.GameName;
         ExeLine = result.ExePath is null ? "" : string.Format(Str.FoundFmt, Path.GetFileName(result.ExePath));
@@ -223,6 +227,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
             GameScanner.GameScanIssue.ExeMissing => string.Format(Str.ErrScanExeMissingFmt, r.Detail ?? ""),
             GameScanner.GameScanIssue.LanguageFilesMissing => Str.ErrScanLanguageMissing,
             GameScanner.GameScanIssue.RadioBanksMissing => Str.ErrScanRadioBanksMissing,
+            GameScanner.GameScanIssue.NoMatchingStations => Str.ErrScanNoMatchingStations,
             GameScanner.GameScanIssue.AccessDenied => string.Format(Str.ErrScanAccessDeniedFmt, r.Detail ?? ""),
             GameScanner.GameScanIssue.ResourceReadDenied => string.Format(Str.ErrScanResourceReadDeniedFmt, r.Detail ?? ""),
             GameScanner.GameScanIssue.EncryptedResources => string.Format(Str.ErrScanEncryptedResourcesFmt, r.Detail ?? ""),
@@ -304,7 +309,7 @@ public sealed partial class SettingsWindowViewModel : ObservableObject
             draft.ShuffleStationPlaylists = ShuffleStationPlaylists;
             draft.VorbisQuality = VorbisQuality;
         });
-        SavedScan = _validatedScan;
+        SavedScan = LastScan;
         Saved = true;
         return true;
     }

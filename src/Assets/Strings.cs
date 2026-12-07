@@ -152,6 +152,8 @@ public static class Str
     public const string StatusBuildPublishing = "Publishing radio files…";
     public const string StatusBuildRadioChangedFmt = "{0} changed on disk. Reload the station before building.";
     public const string StatusBuildBankChanged = "The bank has changed since it was opened. Reload the station before building.";
+    public const string ErrBuildUnverifiedTrackIdsFmt = "Cannot add tracks because the editor could not verify track IDs in {0}. Repair that bank and reopen the game folder.";
+    public const string ErrRemoveUnverifiedTrackIdsFmt = "Cannot remove tracks because the editor could not verify track IDs in {0}. Repair that bank and reopen the game folder.";
     public const string DlgBankTooLargeWarnTitle = "Bank may be too large";
     public const string DlgBankTooLargeWarnBody = "The projected bank size is over 2 GB. The game may fail to load it, and the build itself can fail. Continue anyway?";
     public const string DlgBankTooLargeWarnOk = "Build anyway";
@@ -169,6 +171,12 @@ public static class Str
     public const string ErrScanEncryptedResourcesFmt = "Windows blocked access to an encrypted game resource: {0}. FHRE requires readable and writable game resources. Changing file permissions alone does not unlock an encrypted package.";
     public const string ErrScanResourceReadErrorFmt = "Could not read a required radio file: {0}. FHRE cannot load or edit this installation.";
     public const string ErrScanInvalidResourceFmt = "A required radio file is damaged or incompatible: {0}.";
+    public const string DlgRadioScanWarningTitle = "Radio files warning";
+    public const string TipRadioScanWarning = "Some radio files could not be loaded.\n\nClick for details.";
+    public const string DlgRadioScanPartial = "The following radio files could not be loaded:";
+    public const string DlgRadioScanBlocked = "The editor could not open any stations. Review the file errors below.";
+    public const string DlgRadioScanFileFmt = "File: {0}";
+    public const string DlgRadioScanReasonFmt = "Reason: {0}";
     public const string ErrScanNoMatchingStations = "No installed track banks match this localization.";
     public const string ErrScanTransientLockFmt = "A game file or folder is in use by another process: {0}. Close the application using it and try again.";
     public const string ErrScanOtherErrorFmt = "Could not read game files ({0}).";

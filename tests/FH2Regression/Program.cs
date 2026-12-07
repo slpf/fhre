@@ -256,6 +256,9 @@ static void TestStagedAudio(string temp)
     });
     var eligible = typeof(MainWindowViewModel).GetMethod("IsResetEligible", BindingFlags.NonPublic | BindingFlags.Static)!;
     Check(!(bool) eligible.Invoke(null, [original])!, "FH2 untouched stock markers were selected for a custom-marker reset.");
+    var modern = new TrackItemViewModel(new RadioTrack { SoundName = "STOCK", Origin = TrackOrigin.Original,
+        SampleLength = 480000, SampleRate = 48000, Markers = new Dictionary<string, long> { ["DJStart"] = 90000, ["StingerStart"] = 20000 } });
+    Check(!(bool)eligible.Invoke(null, [modern])!, "Bulk reset selected original audio with a custom stinger.");
 }
 
 static void TestModernXml(string temp)

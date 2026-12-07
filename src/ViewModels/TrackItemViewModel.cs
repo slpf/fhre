@@ -118,12 +118,60 @@ public sealed partial class TrackItemViewModel : ObservableObject
 
     private bool _replaceAllMarkers;
     private HashSet<string>? _editedMarkerNames;
+    internal bool RestoreOriginalMarkers { get; private set; }
     internal bool? ReplaceMetadata { get; set; }
+
+    internal void UseOriginalMarkers(Dictionary<string, long>? markers)
+    {
+        Markers = markers;
+        ClearMarkerEdits();
+        RestoreOriginalMarkers = true;
+    }
+
+    internal void ClearMarkerEdits()
+    {
+        RestoreOriginalMarkers = false;
+        _replaceAllMarkers = false;
+        _editedMarkerNames = null;
+    }
+
+    internal (long Frames, int Rate, Dictionary<string, long>? Markers) ArchiveTiming()
+    {
+        if (Markers is not null || !UsesFileSource || (!_replaceAllMarkers && !IsUnbuilt))
+            return (SampleLength, SampleRate, Markers);
+
+        var frames = SampleLength;
+        var rate = SampleRate;
+        if (IsFileSourceFsb)
+        {
+            var sample = BankBuildService.ReadSingleFsb(FileSource!).Sample;
+            (frames, rate) = (sample.Frames, sample.SampleRate);
+        }
+        else if (Tools.HasFfmpeg || frames <= 0 || rate <= 0)
+        {
+            var wav = AudioDecoder.DecodeAdded(FileSource!, new AppSettings { LoudnessNormalize = false });
+            (rate, frames) = WaveformService.Probe(wav);
+        }
+        if (rate <= 0 || frames <= 0) throw new InvalidDataException($"Missing audio timing for {SoundName}.");
+        return (frames, rate, RadioStationEditor.ComputeAutoMarkers(frames, rate, UsesMilliseconds, UsesTrackBreakDown));
+    }
+
+    internal BackupTrackSource CreateBackupSource()
+    {
+        var (frames, rate, markers) = ArchiveTiming();
+        var edits = _replaceAllMarkers || IsUnbuilt
+            ? markers?.Keys.ToArray() : _editedMarkerNames?.ToArray();
+        return new BackupTrackSource(SoundName, IsCustom, IsReplacing, Replaced, RestoreFsbPath ?? SourcePath,
+            ReplacementPath, RestoreFsbPath is not null ? -1 : SubIndex, Title, Artist, frames, rate, GainDb,
+            Enabled, markers, Normalization, BankId, edits ?? [], RestoreFromBak || RestoreOriginalMarkers,
+            IsReplacing && _replaceAllMarkers);
+    }
 
     internal void SetAllMarkers(Dictionary<string, long>? markers)
     {
         Markers = markers;
         _replaceAllMarkers = true;
+        RestoreOriginalMarkers = false;
         _editedMarkerNames = null;
     }
 
@@ -135,14 +183,15 @@ public sealed partial class TrackItemViewModel : ObservableObject
 
     public BuildItem CreateBuildItem()
     {
-        var preserveMarkers = IsReplacing && ReplaceMetadata.HasValue && !_replaceAllMarkers;
-        var markers = Markers;
-        if (preserveMarkers)
-            markers = _editedMarkerNames is null ? null : markers?.Where(m => _editedMarkerNames.Contains(m.Key)).ToDictionary();
+        var preserveMarkers = RestoreFromBak || IsReplacing && ReplaceMetadata.HasValue && !_replaceAllMarkers;
+        var markers = _replaceAllMarkers || IsUnbuilt ? Markers
+            : _editedMarkerNames is null ? null : Markers?.Where(m => _editedMarkerNames.Contains(m.Key)).ToDictionary();
         return new BuildItem(SoundName, IsCustom && UsesFileSource, UsesFileSource ? FileSource : null, Title, Artist, GainDb,
             Enabled, markers, !IsCustom && IsReplacing, RestoreFromBak,
             MarkerSampleRate: SampleRate > 0 ? SampleRate : BankSampleRate, Normalization: Normalization,
-            BankId: BankId, ReplaceMetadata: IsReplacing ? ReplaceMetadata : null, PreserveMarkers: preserveMarkers);
+            BankId: BankId, ReplaceMetadata: IsReplacing ? ReplaceMetadata : null, PreserveMarkers: preserveMarkers,
+            ReplaceAllMarkers: _replaceAllMarkers, RestoreOriginalMarkers: RestoreOriginalMarkers,
+            EditedMarkersOnly: !_replaceAllMarkers && !IsUnbuilt && _editedMarkerNames is { Count: > 0 });
     }
 
     public void StageReplacement(string sourcePath, string title, string? artist, double durationSeconds,

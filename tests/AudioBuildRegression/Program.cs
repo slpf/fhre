@@ -294,6 +294,10 @@ static void TestImportBatch(string temp)
         "An invalid entry partially changed the station.");
 
     second.SampleLength = 44100;
+    second.Markers = new() { ["SampleLength"] = 123 };
+    Reject(() => vm.ApplyImport(pack, mapping), "Import accepted a track attribute as a marker.");
+    Check(original.Title == "Pending" && !vm.HasUnsavedChanges && tracks.Count == 1, "Marker validation changed part of the import.");
+    second.Markers = null;
     try
     {
         vm.ApplyImport(pack, mapping);
@@ -597,6 +601,11 @@ static async Task TestPreviewMarkersAsync(string input)
         "Modern waveform preview changed preserved marker timing.");
     await vm.LoadPeaksAsync(track);
     Check(track.Markers!["TrackStart"] == 48000, "Repeated preview rescaled marker timing twice.");
+    var draft = new EditWindowViewModel(track);
+    draft.AllMarkers.Single(field => field.Name == "DJDrop").SecondsText = "2";
+    draft.Apply(track);
+    var item = track.CreateBuildItem();
+    Check(item.MarkerSampleRate == 48000 && item.Markers!["DJDrop"] == 96000, "Reopened preview saved a marker at the wrong rate.");
     Console.WriteLine("Verified preserved modern markers after 44.1 kHz audio preview and repeated preview.");
 }
 

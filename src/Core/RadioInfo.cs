@@ -364,6 +364,13 @@ public sealed class RadioStationEditor(XElement station)
         return fr is null ? 0 : fr.Elements("Entry").Count();
     }
 
+    internal int FreeRoamActiveCount(IReadOnlySet<ulong> bankIds)
+    {
+        if (FreeRoamPlaylist is not { } playlist) return 0;
+        return NamedEntries(playlist, UsesMilliseconds ? "SoundName" : "Name")
+            .Select(entry => Lookup.SoundNameToId(entry.Key.Name)).Distinct().Count(bankIds.Contains);
+    }
+
     public void SetEnabled(string soundName, bool enabled)
     {
         if (!UsesMilliseconds)
@@ -552,29 +559,22 @@ public sealed class RadioStationEditor(XElement station)
         return result;
     }
 
-    public static void ApplyXmlMarkerRules(IDictionary<string, long> markers, long sampleLength)
+    public static void ApplyXmlMarkerRules(IDictionary<string, long> markers, long sampleLength, bool preserveExplicit = false)
     {
-        if (markers.TryGetValue("DJStart", out var dj))
+        if (sampleLength > 0)
+        {
+            var last = sampleLength - 1;
+            foreach (var key in markers.Keys.ToList())
+                if (markers[key] > last) markers[key] = last;
+        }
+        if (markers.TryGetValue("DJStart", out var dj) && !(preserveExplicit && markers.ContainsKey("StingerStart")))
         {
             markers["StingerStart"] = dj < 0 ? -1 : Math.Max(0, dj - 1000);
         }
 
-        if (markers.TryGetValue("PostDrop", out var pdForBreak))
+        if (markers.TryGetValue("PostDrop", out var pdForBreak) && !(preserveExplicit && markers.ContainsKey("TrackBreakDown")))
         {
             markers["TrackBreakDown"] = pdForBreak;
-        }
-
-        if (sampleLength > 0)
-        {
-            var last = sampleLength - 1;
-
-            foreach (var key in markers.Keys.ToList())
-            {
-                if (markers[key] > last)
-                {
-                    markers[key] = last;
-                }
-            }
         }
     }
 
@@ -602,7 +602,7 @@ public sealed class RadioStationEditor(XElement station)
         return result;
     }
 
-    public bool SetMarkers(string soundName, IReadOnlyDictionary<string, long> markers, int sampleRate = 0)
+    public bool SetMarkers(string soundName, IReadOnlyDictionary<string, long> markers, int sampleRate = 0, bool preserveExplicit = false)
     {
         var usesTrackBreakDown = UsesTrackBreakDown;
         return EditSamples(soundName, sample =>
@@ -614,11 +614,6 @@ public sealed class RadioStationEditor(XElement station)
             {
                 UseNativeBreakdown(positions);
             }
-            var current = ReadMarkers(sample);
-            if (positions.All(m => current.TryGetValue(m.Key, out var value) && value == m.Value))
-            {
-                return;
-            }
             if (UsesMilliseconds)
             {
                 positions = positions.Where(m => MillisecondMarkerNames.Contains(m.Key)).ToDictionary();
@@ -626,9 +621,9 @@ public sealed class RadioStationEditor(XElement station)
             }
             else
             {
-                ApplyXmlMarkerRules(positions, (long?) sample.Attribute("SampleLength") ?? 0);
+                ApplyXmlMarkerRules(positions, (long?) sample.Attribute("SampleLength") ?? 0, preserveExplicit);
             }
-            if (usesTrackBreakDown)
+            if (usesTrackBreakDown && positions.ContainsKey("TrackBreakDown"))
             {
                 NormalizeBreakdownSchema(sample, true);
             }
@@ -694,26 +689,18 @@ public sealed class RadioStationEditor(XElement station)
 
     private static void WriteMarkers(XElement sample, IReadOnlyDictionary<string, long> markers)
     {
-        var markerElements = sample.Elements("Marker").ToList();
-        if (markerElements.Count == 0)
-        {
-            foreach (var (name, position) in markers)
-            {
-                sample.SetAttributeValue(name, position);
-            }
-
-            return;
-        }
+        var markerElements = sample.Elements("Marker").ToLookup(m => (string?)m.Attribute("Name"));
         foreach (var (name, position) in markers)
         {
-            var existing = markerElements.FirstOrDefault(m => (string?) m.Attribute("Name") == name);
-            if (existing is not null)
-            {
+            var known = MarkerNames.Contains(name, StringComparer.Ordinal);
+            var attribute = known ? sample.Attribute(name) : null;
+            attribute?.SetValue(position);
+            foreach (var existing in markerElements[name])
                 existing.SetAttributeValue("Position", position);
-            }
-            else
+            if (attribute is null && !markerElements.Contains(name) && known)
             {
-                sample.Add(new XElement("Marker", new XAttribute("Name", name), new XAttribute("Position", position)));
+                if (markerElements.Count == 0) sample.SetAttributeValue(name, position);
+                else sample.Add(new XElement("Marker", new XAttribute("Name", name), new XAttribute("Position", position)));
             }
         }
     }
@@ -747,12 +734,11 @@ public sealed class RadioStationEditor(XElement station)
     {
         return EditSamples(soundName, sample =>
         {
-            if ((long?)sample.Attribute("SampleLength") == XmlLength(frames, rate)
-                && (UsesMilliseconds || (int?)sample.Attribute("SampleRate") == rate)
-                && !replaced && (string?)sample.Attribute("Replaced") != "true") return;
-
-            SetAudioTiming(sample, frames, rate, preserveMarkers: true);
-            sample.SetAttributeValue("Replaced", replaced ? "true" : null);
+            if ((long?)sample.Attribute("SampleLength") != XmlLength(frames, rate)
+                || !UsesMilliseconds && (int?)sample.Attribute("SampleRate") != rate)
+                SetAudioTiming(sample, frames, rate, preserveMarkers: true);
+            if (replaced != ((string?)sample.Attribute("Replaced") == "true"))
+                sample.SetAttributeValue("Replaced", replaced ? "true" : null);
         });
     }
 
@@ -762,25 +748,29 @@ public sealed class RadioStationEditor(XElement station)
         var milliseconds = UsesMilliseconds;
         if (preserveMarkers)
         {
-            var xmlRate = (int?)sample.Attribute("SampleRate");
-            var oldRate = xmlRate is > 0 ? xmlRate.Value : previousRate;
-            var rescale = !milliseconds && oldRate > 0 && sampleRate > 0 && oldRate != sampleRate;
-            var last = milliseconds ? xmlLength : Math.Max(0, xmlLength - 1);
-            var positions = sample.Attributes().Where(a => MarkerNames.Contains(a.Name.LocalName))
-                .Concat(sample.Elements("Marker").Attributes("Position"));
-            foreach (var attribute in positions)
-            {
-                if (!long.TryParse(attribute.Value, out var position) || position < 0) continue;
-                var scaled = rescale
-                    ? Math.Round(position * (decimal)sampleRate / oldRate, MidpointRounding.AwayFromZero) : position;
-                var bounded = (long)Math.Min(scaled, last);
-                if (position != bounded) attribute.SetValue(bounded);
-            }
+            var oldRate = (int?)sample.Attribute("SampleRate");
+            RescaleMarkers(sample, xmlLength, sampleRate, oldRate is > 0 ? oldRate.Value : previousRate, milliseconds);
         }
         sample.SetAttributeValue("SampleLength", xmlLength);
         sample.SetAttributeValue("SampleRate", milliseconds ? null : sampleRate);
         if (!preserveMarkers) ApplyCustomMarkers(sample, sampleLength, milliseconds, sampleRate, UsesTrackBreakDown);
         sample.Elements("BPM").Remove();
+    }
+
+    private static void RescaleMarkers(XElement sample, long xmlLength, int sampleRate, int oldRate, bool milliseconds)
+    {
+        var rescale = !milliseconds && oldRate > 0 && sampleRate > 0 && oldRate != sampleRate;
+        var last = milliseconds ? xmlLength : Math.Max(0, xmlLength - 1);
+        var positions = sample.Attributes().Where(a => MarkerNames.Contains(a.Name.LocalName))
+            .Concat(sample.Elements("Marker").Attributes("Position"));
+        foreach (var attribute in positions)
+        {
+            if (!long.TryParse(attribute.Value, out var position) || position < 0) continue;
+            var scaled = rescale
+                ? Math.Round(position * (decimal)sampleRate / oldRate, MidpointRounding.AwayFromZero) : position;
+            var bounded = (long)Math.Min(scaled, last);
+            if (position != bounded) attribute.SetValue(bounded);
+        }
     }
 
     public bool ClearReplacement(string soundName)
@@ -851,46 +841,12 @@ public sealed class RadioStationEditor(XElement station)
         {
             NormalizeBreakdownSchema(sample, true);
         }
-        var markerElems = sample.Elements("Marker").ToList();
-
-        if (markerElems.Count > 0)
-        {
-            var existing = new HashSet<string>();
-
-            foreach (var mk in markerElems)
-            {
-                var n = (string?) mk.Attribute("Name");
-
-                if (n is not null && pos.TryGetValue(n, out var p))
-                {
-                    mk.SetAttributeValue("Position", p);
-                }
-                else
-                {
-                    mk.SetAttributeValue("Position", -1);
-                }
-
-                if (n is not null) existing.Add(n);
-            }
-
-            foreach (var (name, p) in pos)
-            {
-                if (!existing.Contains(name))
-                {
-                    sample.Add(new XElement("Marker", new XAttribute("Name", name), new XAttribute("Position", p)));
-                }
-            }
-        }
-        else
-        {
-            foreach (var (name, p) in pos)
-            {
-                if (sample.Attribute(name) is not null)
-                {
-                    sample.SetAttributeValue(name, p);
-                }
-            }
-        }
+        foreach (var attr in sample.Attributes().Where(a => MarkerNames.Contains(a.Name.LocalName)))
+            if (!pos.ContainsKey(attr.Name.LocalName)) attr.SetValue(-1);
+        foreach (var marker in sample.Elements("Marker"))
+            if ((string?)marker.Attribute("Name") is not { } name || !pos.ContainsKey(name))
+                marker.SetAttributeValue("Position", -1);
+        WriteMarkers(sample, pos);
     }
 
     public void RemoveCustom(string soundName)
@@ -1016,7 +972,8 @@ public sealed class RadioStationEditor(XElement station)
 
             var restored = new XElement(sample);
             restored.SetAttributeValue("SoundName", targetName);
-            NormalizeBreakdownSchema(restored, usesTrackBreakDown);
+            if (usesTrackBreakDown != reference.UsesTrackBreakDown)
+                NormalizeBreakdownSchema(restored, usesTrackBreakDown);
             trackList.Add(restored);
         }
 
@@ -1071,19 +1028,31 @@ public sealed class RadioStationEditor(XElement station)
 
     internal bool SameAudioFields(RadioStationEditor reference, string soundName)
     {
-        var current = FindSample(soundName);
-        var original = reference.FindSample(soundName);
-        return current is not null && original is not null
-            && AudioDimensions.Concat(MarkerNames).All(attribute => current.Attribute(attribute)?.Value == original.Attribute(attribute)?.Value)
-            && AudioElements.All(name => current.Elements(name).SequenceEqual(original.Elements(name), XNode.EqualityComparer));
+        var current = RowsByList(soundName);
+        var originals = reference.RowsByList(soundName);
+        if (current.Count == 0 || current.Count != originals.Count) return false;
+        foreach (var group in current)
+        {
+            var source = originals[group.Key];
+            if (group.Count() != source.Count()) return false;
+            foreach (var (row, prior) in group.Zip(source))
+            {
+                if (AudioDimensions.Concat(MarkerNames).Any(name => row.Element.Attribute(name)?.Value != prior.Element.Attribute(name)?.Value)
+                    || AudioElements.Any(name => !row.Element.Elements(name).SequenceEqual(prior.Element.Elements(name), XNode.EqualityComparer)))
+                    return false;
+            }
+        }
+        return true;
     }
+
+    private ILookup<string, (XElement Element, XComment? Comment)> RowsByList(string soundName) =>
+        TrackNodes().Where(row => (string?)row.Element.Attribute("SoundName") == soundName)
+            .OrderBy(row => (XNode?)row.Comment ?? row.Element, XNode.DocumentOrderComparer)
+            .ToLookup(row => (string?)(row.Comment?.Parent ?? row.Element.Parent)?.Attribute("Type") ?? "");
 
     internal bool RestoreAudioFieldsFrom(RadioStationEditor reference, string soundName, bool restoreMarkers)
     {
-        var original = reference.FindSample(soundName);
-        if (original is null) return false;
-
-        return EditSamples(soundName, sample =>
+        return EditFromReference(reference, soundName, (original, sample) =>
         {
             if (!restoreMarkers && AudioDimensions.All(attribute => sample.Attribute(attribute)?.Value == original.Attribute(attribute)?.Value))
                 return;
@@ -1097,8 +1066,38 @@ public sealed class RadioStationEditor(XElement station)
 
     internal void RestoreTempoFrom(RadioStationEditor reference, string soundName)
     {
-        if (reference.FindSample(soundName) is { } original)
-            EditSamples(soundName, sample => CopyElements(original, sample, "BPM"));
+        EditFromReference(reference, soundName, (original, sample) => CopyElements(original, sample, "BPM"));
+    }
+
+    internal void RestoreOriginalMarkersFrom(RadioStationEditor reference, string soundName)
+    {
+        EditFromReference(reference, soundName, (original, sample) =>
+        {
+            foreach (var name in MarkerNames)
+                sample.SetAttributeValue(name, original.Attribute(name)?.Value);
+            foreach (var name in AudioElements) CopyElements(original, sample, name);
+            if ((long?)sample.Attribute("SampleLength") is { } length &&
+                ((long?)original.Attribute("SampleLength") != length ||
+                 (int?)sample.Attribute("SampleRate") != (int?)original.Attribute("SampleRate")))
+                RescaleMarkers(sample, length, (int?)sample.Attribute("SampleRate") ?? 0,
+                    (int?)original.Attribute("SampleRate") ?? 0, UsesMilliseconds);
+        });
+    }
+
+    private bool EditFromReference(RadioStationEditor reference, string soundName, Action<XElement, XElement> edit)
+    {
+        var originals = reference.RowsByList(soundName);
+        var found = false;
+        foreach (var group in RowsByList(soundName))
+        {
+            foreach (var (row, original) in group.Zip(originals[group.Key]))
+            {
+                edit(original.Element, row.Element);
+                if (row.Comment is not null) row.Comment.Value = DisabledMarkup(row.Element);
+                found = true;
+            }
+        }
+        return found;
     }
 
     private static void CopyElements(XElement source, XElement target, string name)

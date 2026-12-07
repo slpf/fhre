@@ -25,6 +25,7 @@ public sealed class BackupTrack
     public NormalizationOverride? Normalization { get; set; }
     public bool Enabled { get; set; } = true;
     public Dictionary<string, long>? Markers { get; set; }
+    public string[]? EditedMarkers { get; set; }
     public string Audio { get; set; } = "";
 }
 
@@ -70,7 +71,10 @@ public sealed record BackupTrackSource(
     bool Enabled,
     Dictionary<string, long>? Markers,
     NormalizationOverride? Normalization = null,
-    ulong? BankId = null);
+    ulong? BankId = null,
+    string[]? EditedMarkers = null,
+    bool RestoreOriginalMarkers = false,
+    bool ResetReplacementMarkers = false);
 
 public static class StationBackupService
 {
@@ -211,6 +215,8 @@ public static class StationBackupService
                 StringComparison.OrdinalIgnoreCase) || BankFileStamp.Read(editorBank!) != expected.Stamp))
             throw new IOException($"The bank changed since it was opened: {expected.Path}. Reload the station before saving a backup.");
 
+        var pendingRestores = sources.Where(t => t.RestoreOriginalMarkers).ToArray();
+        var pendingResets = sources.Where(t => t.ResetReplacementMarkers).ToArray();
         var languageFiles = resources.Languages
             .OrderByDescending(file => LangCode(file).StartsWith("en", StringComparison.OrdinalIgnoreCase));
         var xmlDir = Path.Combine(folder, "xml");
@@ -236,6 +242,16 @@ public static class StationBackupService
 
             if (stationNode is null) continue;
 
+            var snapshot = new RadioStationEditor(stationNode);
+            if (pendingRestores.Length > 0 && resources.OriginalPath(path!) is { } originalPath
+                && RadioInfo.Load(originalPath).StationByNumber(station.Number) is { } original)
+                foreach (var t in pendingRestores) snapshot.RestoreAudioFieldsFrom(original, t.SoundName, restoreMarkers: true);
+            foreach (var t in pendingResets)
+            {
+                if (!snapshot.ApplyReplacement(t.SoundName, t.SampleLength, t.SampleRate)) continue;
+                if (t.IsCustom) snapshot.ClearReplacement(t.SoundName);
+                if (t.Markers is { Count: > 0 } positions) snapshot.SetMarkers(t.SoundName, positions, t.SampleRate);
+            }
             if (resources.OverlayOnlyPath(path!) is { } xmlRelative)
             {
                 overlayFiles.Add(languageFile, xmlRelative);
@@ -305,6 +321,7 @@ public static class StationBackupService
                         Normalization = ext.Equals(".fsb", StringComparison.OrdinalIgnoreCase) ? null : s.Normalization,
                         Enabled = s.Enabled,
                         Markers = s.Markers is { Count: > 0 } ? new Dictionary<string, long>(s.Markers) : null,
+                        EditedMarkers = s.EditedMarkers,
                         Audio = rel,
                     });
                     key++;
@@ -563,7 +580,7 @@ public static class StationBackupService
             ? archivedTracks.Keys.OrderByDescending(path => LangCode(path).StartsWith("en", StringComparison.OrdinalIgnoreCase)).FirstOrDefault()
             : archivedTracks.Keys.FirstOrDefault(path => LangCode(path).Equals(m.EditorLanguage, StringComparison.OrdinalIgnoreCase));
         var editorBank = m.Variants.FirstOrDefault(variant => variant.Variant == m.Variant)?.BankName ?? m.BankName;
-        var playbackOverrides = new Dictionary<BackupTrack, (bool Enabled, bool Markers)>();
+        var playbackOverrides = new Dictionary<BackupTrack, (bool Enabled, Dictionary<string, long>? Markers)>();
         foreach (var track in tracks.Where(t => !IsBankOnlyTrack(t)))
         {
             var sources = archivedTracks.Keys.Where(path => archivedTracks[path].ContainsKey(track.SoundName)).ToArray();
@@ -575,10 +592,12 @@ public static class StationBackupService
             }
             if (sources.Length == 0) continue;
 
-            playbackOverrides.Add(track, (
-                sources.All(path => archivedTracks[path][track.SoundName].Enabled != track.Enabled),
-                track.Markers is { Count: > 0 } markers && sources.All(path =>
-                    !MarkersMatch(referenceStations[path]!.GetMarkers(track.SoundName, track.SampleRate), markers))));
+            var snapshots = sources.Select(path => referenceStations[path]!.GetMarkers(track.SoundName, track.SampleRate)).ToArray();
+            var edits = track.Markers?.Where(pair => track.EditedMarkers is { } names
+                ? names.Contains(pair.Key)
+                : snapshots.All(snapshot => snapshot is null || !snapshot.TryGetValue(pair.Key, out var value) || value != pair.Value))
+                .ToDictionary();
+            playbackOverrides.Add(track, (sources.All(path => archivedTracks[path][track.SoundName].Enabled != track.Enabled), edits));
         }
         var metadataOverrides = new Dictionary<BackupTrack, (bool Title, bool Artist)>();
         foreach (var track in tracks.Where(t => t.Role is "default" or "custom" && !IsBankOnlyTrack(t)))
@@ -759,8 +778,7 @@ public static class StationBackupService
                     }
                     else
                     {
-                        editor.ApplyReplacement(name, frames, sampleRate);
-                        if (t.Role != "replacement") editor.ClearReplacement(name);
+                        editor.RestoreSharedTiming(name, frames, sampleRate, t.Role == "replacement");
                         if (t.Role == "default" && referenceStations[path] is { } original) editor.RestoreTempoFrom(original, name);
                         if (metadataOverrides.TryGetValue(t, out var changed))
                         {
@@ -776,11 +794,10 @@ public static class StationBackupService
                 {
                     var saved = snapshot?.GetValueOrDefault(t.SoundName);
                     var overrides = playbackOverrides.GetValueOrDefault(t);
-                    var useTrackMarkers = saved is null || applyEditorChanges && overrides.Markers;
-                    var markers = useTrackMarkers ? t.Markers : saved?.Markers;
+                    var markers = saved is null ? t.Markers : applyEditorChanges ? overrides.Markers : null;
                     if (markers is { Count: > 0 })
                     {
-                        editor.SetMarkers(TargetName(t), markers, useTrackMarkers ? t.SampleRate : saved!.SampleRate);
+                        editor.SetMarkers(TargetName(t), markers, t.SampleRate, preserveExplicit: true);
                     }
                     if (saved is null || applyEditorChanges && overrides.Enabled)
                         editor.SetEnabled(TargetName(t), t.Enabled);
@@ -861,9 +878,6 @@ public static class StationBackupService
 
     private static string StationSnapshotPath(BackupEntry backup, string xmlPath) =>
         Path.Combine(backup.Folder, "xml", LangCode(xmlPath) + ".xml");
-
-    private static bool MarkersMatch(IReadOnlyDictionary<string, long>? snapshot, IReadOnlyDictionary<string, long> markers) =>
-        snapshot is not null && markers.All(marker => snapshot.TryGetValue(marker.Key, out var value) && value == marker.Value);
 
     private static List<(string Bank, List<BackupTrack> Tracks)> GroupByBank(BackupManifest m, List<BackupTrack> tracks, bool includeEmpty)
     {

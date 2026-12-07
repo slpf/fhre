@@ -32,10 +32,7 @@ public partial class SettingsWindow : Window
 
         if (folders.Count > 0 && folders[0].TryGetLocalPath() is { } path)
         {
-            if (string.Equals(path, Vm.GamePath, StringComparison.Ordinal))
-                await Vm.ValidateAsync();
-            else
-                Vm.GamePath = path;
+            await Vm.SelectGamePathAsync(path);
         }
     }
 

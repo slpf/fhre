@@ -168,33 +168,9 @@ public sealed partial class EditWindowViewModel : ObservableObject
     public string? WavPath { get; set; }
     public AppSettings? Settings { get; set; }
 
-    public Func<Task<(float[]? Peaks, string? Wav)>>? PeaksLoader { get; set; }
-
     [ObservableProperty] private bool _isSuggesting;
-    private bool _peaksLoaded;
 
     public IEnumerable<MarkerField> AllMarkers => Groups.SelectMany(g => g.Fields);
-
-    public async Task EnsurePeaksAsync()
-    {
-        if (_peaksLoaded || PeaksLoader is null)
-        {
-            return;
-        }
-        
-        _peaksLoaded = true;
-        
-        try
-        {
-            var (p, w) = await PeaksLoader();
-            Peaks = p;
-            WavPath = w;
-        }
-        catch
-        {
-            Peaks = null;
-        }
-    }
 
     [ObservableProperty] private string _title;
     [ObservableProperty] private string? _artist;

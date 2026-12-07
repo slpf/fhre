@@ -17,7 +17,7 @@ public static partial class RadioCatalog
     public static List<StationInfo> Build(string gamePath, RadioInfo? radio) =>
         Build(GameScanner.RadioBankNames(gamePath), radio);
 
-    internal static List<StationInfo> Build(IReadOnlyList<string> banks, RadioInfo? radio)
+    internal static List<StationInfo> Build(IReadOnlyList<string> banks, RadioInfo? radio, bool log = true)
     {
         var groups = new Dictionary<int, Dictionary<string, string>>();
 
@@ -54,11 +54,14 @@ public static partial class RadioCatalog
             .Where(st => !string.Equals(st.Name, StreamerModeName, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        var summary = $"RadioCatalog: {stations.Count} stations";
-        Log.Line(Log.IsVerbose
-            ? string.Join(Environment.NewLine, stations.Select(st =>
-                $"  #{st.Number} '{st.Name}' variants=[{string.Join(", ", st.Variants)}]").Prepend(summary))
-            : summary);
+        if (log)
+        {
+            var summary = $"RadioCatalog: {stations.Count} stations";
+            Log.Line(Log.IsVerbose
+                ? string.Join(Environment.NewLine, stations.Select(st =>
+                    $"  #{st.Number} '{st.Name}' variants=[{string.Join(", ", st.Variants)}]").Prepend(summary))
+                : summary);
+        }
         
         return stations;
     }

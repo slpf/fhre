@@ -57,7 +57,7 @@ public partial class App : Application
                 }
                 else if (!vm.HasValidGamePath)
                 {
-                    if (window.IsVisible && !vm.HasValidGamePath && !vm.CanRestoreAll)
+                    if (window.IsVisible && !vm.CanRestoreAll && !vm.HasRadioScanWarning)
                         await window.ShowSettingsAsync(firstRun: true);
                 }
                 else await window.CheckRunningGameAsync();

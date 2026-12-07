@@ -8,9 +8,9 @@ using FH6RB.Services;
 [assembly: AssemblyTitle("Forza Horizon Radio Extender")]
 [assembly: AssemblyDescription("Forza Horizon Radio Extender")]
 [assembly: AssemblyCopyright("Chisou")]
-[assembly: AssemblyVersion("0.5.11")]
-[assembly: AssemblyFileVersion("0.5.11")]
-[assembly: AssemblyInformationalVersion("0.5.11")]
+[assembly: AssemblyVersion("0.5.13")]
+[assembly: AssemblyFileVersion("0.5.13")]
+[assembly: AssemblyInformationalVersion("0.5.13")]
 
 namespace FH6RB;
 

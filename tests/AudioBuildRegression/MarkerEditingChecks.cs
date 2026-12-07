@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Xml.Linq;
 using FH6RB.Core;
 using FH6RB.Services;
 using FH6RB.ViewModels;
@@ -10,6 +11,7 @@ internal static class MarkerEditingChecks
     {
         CheckMarkers();
         CheckExistingMarkers();
+        CheckReplacementXml();
         CheckReplacementOptions(temp);
         CheckPresetCollision();
         CheckCancelledSearch();
@@ -71,6 +73,17 @@ internal static class MarkerEditingChecks
         editor.Apply(track);
         Check(track.Markers is { Count: 2 } && track.Markers["DJDrop"] == 36000 && track.Markers["BinkTransition"] == 60000,
             "Editing a marker rewrote hidden markers or inserted untouched defaults.");
+    }
+
+    private static void CheckReplacementXml()
+    {
+        var station = XElement.Parse("""
+            <RadioStation><SampleList Type="Track"><Sample SoundName="TRACK" SampleRate="48000"
+              SampleLength="200000" DJDrop="15000" BinkTransition="190000"/></SampleList></RadioStation>
+            """);
+        var editor = new RadioStationEditor(station);
+        editor.ApplyReplacement("TRACK", 24000, 48000);
+        Check(editor.GetMarkers("TRACK")!["BinkTransition"] == -1, "Replacement retained a hidden marker outside the audio.");
     }
 
     private static void CheckMarkers()
